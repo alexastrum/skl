@@ -2,7 +2,7 @@
 
 `skl` is a fast, self-contained CLI tool for managing Agent Skills, written in Go.
 
-This project is a Go port of the original [`skills`](https://www.npmjs.com/package/skills) TypeScript package (commonly run via `npx skills`). It tracks upstream [vercel-labs/skills](https://github.com/vercel-labs/skills) v1.9.0 command for command and flag for flag. The skl version mirrors the upstream release it tracks, with the major version set to 0: skills 1.9.0 is skl 0.9.0. It is a single static binary, so there is no `node_modules` to audit and no NPM supply chain to worry about.
+This project is a Go port of the original [`skills`](https://www.npmjs.com/package/skills) TypeScript package (commonly run via `npx skills`). It tracks upstream [vercel-labs/skills](https://github.com/vercel-labs/skills) v1.9.1 command for command and flag for flag. The skl version mirrors the upstream release it tracks, with the major version set to 0: skills 1.9.1 is skl 0.9.1. It is a single static binary, so there is no `node_modules` to audit and no NPM supply chain to worry about.
 
 ## Why Go?
 
@@ -26,7 +26,7 @@ Flat, synchronous Go code with error values instead of async task wrappers fits 
 Bootstrapping V8, imports, and JS parsing makes Node tools feel sluggish. Go is a single compiled binary that starts near-instantly. On my Linux machine `skl version` returns in about 7ms (median of 20 runs, process spawn included), which `time` rounds down to 0.00s.
 
 ### Real error handling
-Go forces you to treat errors as values, not exceptions. Wrapping them at package boundaries and handling them explicitly makes the CLI predictable. Failures carry the upstream `SKILLS_*` diagnostic codes (all 96 are ported), so the message you see is the same one `npx skills` prints.
+Go forces you to treat errors as values, not exceptions. Wrapping them at package boundaries and handling them explicitly makes the CLI predictable. Failures carry the upstream `SKILLS_*` diagnostic codes (all 101 are ported), so the message you see is the same one `npx skills` prints.
 
 ## Installation and usage
 

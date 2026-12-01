@@ -12,13 +12,13 @@ import (
 )
 
 // upstreamVersion is the vercel-labs/skills release that skl tracks.
-const upstreamVersion = "1.9.0"
+const upstreamVersion = "1.9.1"
 
 // version is the skl version. It mirrors upstreamVersion with the major
-// version set to 0 (skills 1.9.0 -> skl 0.9.0); TestVersionMirrorsUpstream
+// version set to 0 (skills 1.9.1 -> skl 0.9.1); TestVersionMirrorsUpstream
 // enforces this. It is a var so release builds can set it with
 // -ldflags "-X main.version=...".
-var version = "0.9.0"
+var version = "0.9.1"
 
 var (
 	reset = "\x1b[0m"

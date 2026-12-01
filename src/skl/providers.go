@@ -1213,12 +1213,21 @@ func DiscoverSkills(basePath, subpath string, opts DiscoverSkillsOptions) ([]Ski
 		}
 		return locked[fpNormalizeSkillName(s.Name)] || locked[fpNormalizeSkillName(filepath.Base(s.Path))]
 	}
+	// Canonical key for a SKILL.md path so symlinked aliases (e.g. .claude -> .agents)
+	// collapse to one discovery entry instead of appearing as ambiguous duplicates (#2671).
+	canonicalSkillMdPath := func(skillMdPath string) string {
+		if real, err := filepath.EvalSymlinks(skillMdPath); err == nil {
+			return real
+		}
+		return skillMdPath
+	}
 	parseAt := func(dir string) *Skill {
 		md, _ := filepath.Abs(filepath.Join(dir, "SKILL.md"))
-		if parsedPaths[md] {
+		dedupeKey := canonicalSkillMdPath(md)
+		if parsedPaths[dedupeKey] {
 			return nil
 		}
-		parsedPaths[md] = true
+		parsedPaths[dedupeKey] = true
 		return parseSkillMdWithWarning(filepath.Join(dir, "SKILL.md"), opts.IncludeInternal)
 	}
 
@@ -2357,8 +2366,11 @@ func fpHTTPGetBytes(rawURL string, max int64) ([]byte, string, bool) {
 	return data, ct, ok
 }
 
+// wellKnownFileFetchTimeout bounds each well-known skill file or artifact download (#2822).
+var wellKnownFileFetchTimeout = 30 * time.Second
+
 func fpHTTPGetBytesStatus(rawURL string, max int64) (data []byte, contentType string, status int, hasStatus bool, ok bool) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), wellKnownFileFetchTimeout)
 	defer cancel()
 	resp, err := providerGet(ctx, rawURL, nil)
 	if err != nil {

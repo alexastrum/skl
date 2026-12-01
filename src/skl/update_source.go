@@ -91,6 +91,34 @@ func BuildLocalCloneSource(e UpdateSourceEntry) string {
 	return source
 }
 
+var githubCompareRepoRe = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`)
+
+func isValidGitHubCompareRepo(repo string) bool {
+	if !githubCompareRepoRe.MatchString(repo) {
+		return false
+	}
+	parts := strings.SplitN(repo, "/", 2)
+	return parts[1] != "." && parts[1] != ".."
+}
+
+// BuildGitHubCompareURL returns a GitHub compare URL between two distinct 40-char
+// commit SHAs for a github.com HTTPS repository, or "" otherwise (#2787).
+func BuildGitHubCompareURL(cloneSource, installed, upstream string) string {
+	if installed == "" || upstream == "" || installed == upstream ||
+		!gitSHA1Hex.MatchString(installed) || !gitSHA1Hex.MatchString(upstream) {
+		return ""
+	}
+	const prefix = "https://github.com/"
+	if !strings.HasPrefix(cloneSource, prefix) {
+		return ""
+	}
+	repo := strings.TrimSuffix(cloneSource[len(prefix):], ".git")
+	if !isValidGitHubCompareRepo(repo) {
+		return ""
+	}
+	return prefix + repo + "/compare/" + installed + ".." + upstream
+}
+
 // ShouldUseFullDepthForUpdate reports whether an update must discover the skill
 // with full depth because the source cannot target a subpath.
 func ShouldUseFullDepthForUpdate(e UpdateSourceEntry) bool {
