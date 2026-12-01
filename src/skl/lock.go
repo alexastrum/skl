@@ -187,24 +187,45 @@ func ReadSkillLock() (SkillLockFile, error) {
 func readGlobalLockPath(path string) (SkillLockFile, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return createEmptyGlobalLock(), nil
+		}
+		return SkillLockFile{}, err
+	}
+	parsed, err := parseOrderedJSON(data)
+	if err != nil {
+		return SkillLockFile{}, ErrInvalidGlobalLockFile(path, err.Error())
+	}
+	top, ok := parsed.(*jsonObject)
+	if !ok {
+		return SkillLockFile{}, ErrInvalidGlobalLockFile(path, `expected an object with "version" and "skills"`)
+	}
+	verVal, hasVer := top.get("version")
+	verNum, okVer := verVal.(json.Number)
+	skillsVal, hasSkills := top.get("skills")
+	_, okSkills := skillsVal.(*jsonObject)
+	if !hasVer || !okVer || !hasSkills || !okSkills {
+		return SkillLockFile{}, ErrInvalidGlobalLockFile(path, `expected an object with "version" and "skills"`)
+	}
+	verFloat, err := verNum.Float64()
+	if err != nil {
+		return SkillLockFile{}, ErrInvalidGlobalLockFile(path, `expected an object with "version" and "skills"`)
+	}
+	if verFloat < float64(GlobalLockVer) {
 		return createEmptyGlobalLock(), nil
 	}
 	var lock SkillLockFile
 	if err := json.Unmarshal(data, &lock); err != nil {
-		return createEmptyGlobalLock(), nil
+		return SkillLockFile{}, ErrInvalidGlobalLockFile(path, err.Error())
 	}
-	if lock.Version < GlobalLockVer || lock.Skills == nil {
-		return createEmptyGlobalLock(), nil
+	if lock.Skills == nil {
+		lock.Skills = make(map[string]SkillLockEntry)
 	}
-	if parsed, err := parseOrderedJSON(data); err == nil {
-		if top, ok := parsed.(*jsonObject); ok {
-			typed := make(map[string]SkillLockEntry, len(lock.Skills))
-			for k, v := range lock.Skills {
-				typed[k] = v
-			}
-			lock.orig = &globalLockOrig{top: top, skills: typed}
-		}
+	typed := make(map[string]SkillLockEntry, len(lock.Skills))
+	for k, v := range lock.Skills {
+		typed[k] = v
 	}
+	lock.orig = &globalLockOrig{top: top, skills: typed}
 	return lock, nil
 }
 
@@ -328,7 +349,8 @@ func globalLockJSON(lock SkillLockFile) (*jsonObject, error) {
 	return out, nil
 }
 
-// WriteSkillLock writes the global skill lock file, returning any filesystem error (#2606).
+// WriteSkillLock writes the global skill lock file atomically, writing through a
+// symlink when the lock path is symlinked, and returning any filesystem error (#2606, #2779).
 // Like upstream (JSON.stringify(lock, null, 2)), there is no trailing newline.
 func WriteSkillLock(lock SkillLockFile) error {
 	path := GetSkillLockPath()
@@ -344,7 +366,11 @@ func WriteSkillLock(lock SkillLockFile) error {
 	}
 	var buf bytes.Buffer
 	writeJSONStringify(&buf, doc, "")
-	if err := os.WriteFile(path, buf.Bytes(), 0644); err != nil {
+	target := path
+	if real, err := filepath.EvalSymlinks(path); err == nil {
+		target = real
+	}
+	if err := writeFileAtomic(target, buf.Bytes()); err != nil {
 		return fmt.Errorf("write global skill lock %s: %w", path, err)
 	}
 	return nil
@@ -443,17 +469,14 @@ func IsPromptDismissed(promptKey string) bool {
 
 // DismissPrompt records a dismissed prompt in the global lock file.
 func DismissPrompt(promptKey string) error {
-	lock, err := ReadSkillLock()
-	if err != nil {
-		return err
-	}
-	if lock.Dismissed == nil {
-		lock.Dismissed = &DismissedPrompts{}
-	}
-	if promptKey == "findSkillsPrompt" {
-		lock.Dismissed.FindSkillsPrompt = true
-	}
-	return WriteSkillLock(lock)
+	return updateGlobalPreferences(func(lock *SkillLockFile) {
+		if lock.Dismissed == nil {
+			lock.Dismissed = &DismissedPrompts{}
+		}
+		if promptKey == "findSkillsPrompt" {
+			lock.Dismissed.FindSkillsPrompt = true
+		}
+	})
 }
 
 // GetLastSelectedAgents returns the last selected agents stored in the global lock file.
@@ -467,11 +490,24 @@ func GetLastSelectedAgents() ([]string, error) {
 
 // SaveSelectedAgents persists the selected agents list in the global lock file.
 func SaveSelectedAgents(agents []string) error {
+	return updateGlobalPreferences(func(lock *SkillLockFile) {
+		lock.LastSelectedAgents = agents
+	})
+}
+
+// globalLockWarnWriter is where preference-write warnings go (overridable in tests).
+var globalLockWarnWriter io.Writer = os.Stderr
+
+func updateGlobalPreferences(change func(*SkillLockFile)) error {
 	lock, err := ReadSkillLock()
 	if err != nil {
+		if IsDiagnostic(err, CodeInvalidGlobalLock) {
+			fmt.Fprintf(globalLockWarnWriter, "%sWarning: %s%s\n", ansiYellow, FormatError(err), ansiReset)
+			return nil
+		}
 		return err
 	}
-	lock.LastSelectedAgents = agents
+	change(&lock)
 	return WriteSkillLock(lock)
 }
 
@@ -735,6 +771,27 @@ func renameWithWindowsRetry(src, dest string) error {
 	}
 }
 
+func writeFileAtomic(path string, data []byte) error {
+	// Preserve write-permission errors on read-only lock files across POSIX (where rename
+	// mutates the parent directory rather than checking target file permissions).
+	if f, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
+		_ = f.Close()
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+
+	tempPath := fmt.Sprintf("%s.%d.%s.tmp", path, os.Getpid(), lockRandomHex(6))
+	if err := os.WriteFile(tempPath, data, 0o666); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	if err := renameWithWindowsRetry(tempPath, path); err != nil {
+		_ = os.Remove(tempPath)
+		return err
+	}
+	return nil
+}
+
 func writeLocalLockUnlocked(lock LocalSkillLockFile, cwd, path string) error {
 	normalizedSkills := make(map[string]LocalSkillLockEntry, len(lock.Skills))
 	for k, entry := range lock.Skills {
@@ -757,20 +814,7 @@ func writeLocalLockUnlocked(lock LocalSkillLockFile, cwd, path string) error {
 		return err
 	}
 
-	// Preserve write-permission errors on read-only lock files across POSIX (where rename
-	// mutates the parent directory rather than checking target file permissions).
-	if f, err := os.OpenFile(path, os.O_WRONLY, 0); err == nil {
-		_ = f.Close()
-	} else if !os.IsNotExist(err) {
-		return fmt.Errorf("write local lock %s: %w", path, err)
-	}
-
-	tempPath := fmt.Sprintf("%s.%d.%s.tmp", path, os.Getpid(), lockRandomHex(6))
-	if err := os.WriteFile(tempPath, data, 0o666); err != nil {
-		return fmt.Errorf("write local lock %s: %w", path, err)
-	}
-	if err := renameWithWindowsRetry(tempPath, path); err != nil {
-		_ = os.Remove(tempPath)
+	if err := writeFileAtomic(path, data); err != nil {
 		return fmt.Errorf("write local lock %s: %w", path, err)
 	}
 	return nil

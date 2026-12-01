@@ -354,11 +354,13 @@ func agentHasSkill(agentType AgentType, global bool, cwd, folderName, skillName 
 }
 
 // ShortenPath replaces the home dir with ~ and cwd with . for display.
+// Only whole path segments match, so /Users/alex is not shortened under HOME=/Users/al (#2821).
 func ShortenPath(fullPath, cwd string) string {
-	if home, err := os.UserHomeDir(); err == nil && home != "" && strings.HasPrefix(fullPath, home) {
+	sep := string(filepath.Separator)
+	if home, err := os.UserHomeDir(); err == nil && home != "" && (fullPath == home || strings.HasPrefix(fullPath, home+sep)) {
 		return "~" + fullPath[len(home):]
 	}
-	if cwd != "" && strings.HasPrefix(fullPath, cwd) {
+	if cwd != "" && (fullPath == cwd || strings.HasPrefix(fullPath, cwd+sep)) {
 		return "." + fullPath[len(cwd):]
 	}
 	return fullPath
@@ -480,7 +482,14 @@ func runList(args []string, cwd string, stdout, stderr io.Writer) int {
 	locked := map[string]listLockEntry{}
 	var lockKeys []string
 	if opts.Global {
-		gl, _ := ReadSkillLock()
+		gl, err := ReadSkillLock()
+		if err != nil {
+			if !IsDiagnostic(err, CodeInvalidGlobalLock) {
+				fmt.Fprintf(stderr, "Error: %v\n", err)
+				return 1
+			}
+			fmt.Fprintf(stderr, "%sWarning: %s%s\n", ansiYellow, FormatError(err), ansiReset)
+		}
 		for k, e := range gl.Skills {
 			locked[k] = listLockEntry{Source: e.Source, SourceURL: e.SourceUrl, SourceType: e.SourceType, SkillName: e.SkillName, PluginName: e.PluginName}
 			lockKeys = append(lockKeys, k)

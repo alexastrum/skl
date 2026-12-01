@@ -584,26 +584,28 @@ type addPlan struct {
 	conflicts       map[int]map[int]*categoryConflict
 }
 
-func findCategoryConflict(skillName string, target InstallTarget, global bool, cwd string) *categoryConflict {
+func findCategoryConflict(skillName string, target InstallTarget, global bool, mode InstallMode, cwd string) *categoryConflict {
 	agentPath := GetTargetInstallPath(skillName, target, global, cwd)
 	if skills := FindCategoryDirSkills(agentPath); len(skills) > 0 {
 		return &categoryConflict{path: agentPath, skills: skills}
 	}
-	canonicalPath := GetCanonicalPath(skillName, global, cwd)
-	if !PathsOverlap(agentPath, canonicalPath) {
-		if skills := FindCategoryDirSkills(canonicalPath); len(skills) > 0 {
-			return &categoryConflict{path: canonicalPath, skills: skills}
+	if mode != InstallModeCopy {
+		canonicalPath := GetCanonicalPath(skillName, global, cwd)
+		if !PathsOverlap(agentPath, canonicalPath) {
+			if skills := FindCategoryDirSkills(canonicalPath); len(skills) > 0 {
+				return &categoryConflict{path: canonicalPath, skills: skills}
+			}
 		}
 	}
 	return nil
 }
 
-func buildCategoryConflicts(units []addUnit, targets []InstallTarget, global bool, cwd string) map[int]map[int]*categoryConflict {
+func buildCategoryConflicts(units []addUnit, targets []InstallTarget, global bool, mode InstallMode, cwd string) map[int]map[int]*categoryConflict {
 	var out map[int]map[int]*categoryConflict
 	for ui, u := range units {
 		name := addSkillName(u.skill.Skill)
 		for ti, t := range targets {
-			if c := findCategoryConflict(name, t, global, cwd); c != nil {
+			if c := findCategoryConflict(name, t, global, mode, cwd); c != nil {
 				if out == nil {
 					out = make(map[int]map[int]*categoryConflict)
 				}
@@ -633,16 +635,31 @@ type unitResult struct {
 func addExecuteInstall(plan addPlan) []unitResult {
 	var results []unitResult
 	for ui, u := range plan.units {
+		var eligible []InstallTarget
 		for ti, t := range plan.targets {
-			if plan.hasConflict(ui, ti) != nil {
-				continue
+			if plan.hasConflict(ui, ti) == nil {
+				eligible = append(eligible, t)
 			}
+		}
+		// Copy mode has no shared .agents/skills copy to fall back on, so when every
+		// target would be skipped for a missing project directory, create them
+		// instead of installing nowhere (#2058, #2847).
+		createAllRoots := plan.mode == InstallModeCopy && len(eligible) > 0
+		if createAllRoots {
+			for _, t := range eligible {
+				if !ShouldSkipProjectAgentDir(t.Agent, plan.global, plan.cwd, plan.explicit[t.Agent]) {
+					createAllRoots = false
+					break
+				}
+			}
+		}
+		for _, t := range eligible {
 			res := InstallSkillForAgent(u.skill.Skill, t.Agent, InstallOptions{
 				Global:                 plan.global,
 				Cwd:                    plan.cwd,
 				Mode:                   plan.mode,
 				EveSubagent:            t.EveSubagent,
-				CreateMissingAgentRoot: plan.explicit[t.Agent],
+				CreateMissingAgentRoot: createAllRoots || plan.explicit[t.Agent],
 				Verbose:                plan.verbose,
 			})
 			// A skipped result without a reason means the source is the destination;
@@ -678,13 +695,19 @@ func (f lockWriteFailure) String() string {
 }
 
 func addFirstSuccessful(results []unitResult, u addUnit) *unitResult {
+	var fallback *unitResult
 	for i := range results {
 		r := &results[i]
 		if r.unit.src == u.src && r.unit.skill.Path == u.skill.Path && r.unit.skill.Name == u.skill.Name && r.res.Success {
-			return r
+			if r.res.SkipReason != SkipReasonMissingAgentProjectDirectory {
+				return r
+			}
+			if fallback == nil {
+				fallback = r
+			}
 		}
 	}
-	return nil
+	return fallback
 }
 
 // addUnitHash is the content hash recorded in the project lock: the skill folder at its
@@ -1577,7 +1600,7 @@ func RunAddParsed(p ParsedAddCLI, aio AddIO) int {
 	}
 
 	recordSubagents := addHasAgent(targetAgents, "eve") && (len(eveSubagents) > 1 || (len(eveSubagents) == 1 && eveSubagents[0] != ""))
-	conflicts := buildCategoryConflicts(units, targets, global, cwd)
+	conflicts := buildCategoryConflicts(units, targets, global, mode, cwd)
 	plan := addPlan{
 		units: units, targets: targets, targetAgents: targetAgents, global: global, mode: mode,
 		lockedCopy: lockedCopy, explicit: explicit, cwd: cwd, subagents: eveSubagents,
@@ -1654,12 +1677,20 @@ func RunAddParsed(p ParsedAddCLI, aio AddIO) int {
 				entry.Scope = "project"
 			}
 			if len(mine) > 0 {
-				entry.Path = mine[0].res.CanonicalPath
-				if entry.Path == "" {
-					entry.Path = mine[0].res.Path
+				// A skipped copy target has no files at its path; report one that was written (#2847).
+				written := mine[0]
+				for _, m := range mine {
+					if m.res.SkipReason != SkipReasonMissingAgentProjectDirectory {
+						written = m
+						break
+					}
 				}
-				if mine[0].res.Mode != "" {
-					entry.Mode = mine[0].res.Mode
+				entry.Path = written.res.CanonicalPath
+				if entry.Path == "" {
+					entry.Path = written.res.Path
+				}
+				if written.res.Mode != "" {
+					entry.Mode = written.res.Mode
 				}
 			}
 			entry.Agents = []string{}
@@ -1995,6 +2026,29 @@ func addPrintSummary(w io.Writer, plan addPlan) {
 	}
 }
 
+// addBuildCopyResultLines formats copy-mode results: one line per distinct written path,
+// then any agents skipped because their project directory does not exist (#2847).
+func addBuildCopyResultLines(skillName string, results []unitResult, cwd string) []string {
+	lines := []string{fmt.Sprintf("✓ %s (copied)", skillName)}
+	seen := map[string]bool{}
+	var skipped []string
+	for _, r := range results {
+		if r.res.SkipReason == SkipReasonMissingAgentProjectDirectory {
+			skipped = append(skipped, addTargetName(r.target))
+			continue
+		}
+		sp := addShortenPath(r.res.Path, cwd)
+		if !seen[sp] {
+			seen[sp] = true
+			lines = append(lines, "  → "+sp)
+		}
+	}
+	if len(skipped) > 0 {
+		lines = append(lines, "  skipped: "+addFormatList(skipped, 5)+" (project directory not found)")
+	}
+	return lines
+}
+
 // addResultLines splits per-target results into universal/symlinked/copied/skipped (#2271).
 func addResultLines(results []unitResult, targetAgents []AgentType, global bool) []string {
 	universal, symlinkAgents := SplitAgentsByType(targetAgents, global)
@@ -2072,15 +2126,7 @@ func addPrintResults(w io.Writer, plan addPlan, results []unitResult) {
 			first := ps.results[0]
 			name := addSkillName(ps.unit.skill.Skill)
 			if first.res.Mode == InstallModeCopy {
-				lines = append(lines, fmt.Sprintf("✓ %s (copied)", name))
-				seen := map[string]bool{}
-				for _, r := range ps.results {
-					sp := addShortenPath(r.res.Path, plan.cwd)
-					if !seen[sp] {
-						seen[sp] = true
-						lines = append(lines, "  → "+sp)
-					}
-				}
+				lines = append(lines, addBuildCopyResultLines(name, ps.results, plan.cwd)...)
 				continue
 			}
 			if first.res.CanonicalPath != "" {

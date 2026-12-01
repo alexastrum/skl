@@ -122,7 +122,10 @@ func pathsOverlap(a, b string) bool {
 	return PathsOverlap(a, b)
 }
 
-func shouldSkipProjectAgentSymlink(agentType AgentType, isGlobal bool, cwd string, createMissingAgentRoot bool) bool {
+// ShouldSkipProjectAgentDir reports whether a project-scoped install should skip
+// creating/writing a non-universal agent's project directory when that directory
+// does not already exist in cwd (#2058, #2847).
+func ShouldSkipProjectAgentDir(agentType AgentType, isGlobal bool, cwd string, createMissingAgentRoot bool) bool {
 	agent, ok := Agents[agentType]
 	if !ok {
 		return false
@@ -592,6 +595,17 @@ func InstallSkillForAgent(skill Skill, agentType AgentType, opts InstallOptions)
 	}
 
 	if mode == InstallModeCopy {
+		// Same rule as symlink mode below: don't create a project directory for an
+		// agent the project doesn't use (#2058, #2847).
+		if ShouldSkipProjectAgentDir(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot) {
+			return InstallResult{
+				Success:    true,
+				Path:       agentDir,
+				Mode:       InstallModeCopy,
+				Skipped:    true,
+				SkipReason: SkipReasonMissingAgentProjectDirectory,
+			}
+		}
 		if err := cleanAndCreateDirectory(agentDir); err != nil {
 			return failResult(agentDir, mode, err)
 		}
@@ -606,7 +620,7 @@ func InstallSkillForAgent(skill Skill, agentType AgentType, opts InstallOptions)
 		return InstallResult{Success: true, Path: canonicalDir, CanonicalPath: canonicalDir, Mode: mode, Skipped: true}
 	}
 	linksAgentDir := !(opts.Global && ReadsCanonicalGlobally(agentType)) &&
-		!shouldSkipProjectAgentSymlink(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot)
+		!ShouldSkipProjectAgentDir(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot)
 	if !sourceIsCanonical {
 		if err := assertNotCategoryDir(canonicalDir); err != nil {
 			return failResult(agentDir, mode, err)
@@ -682,7 +696,7 @@ func linkCanonicalToAgent(canonicalDir, agentDir string, agentType AgentType, mo
 	if opts.Global && ReadsCanonicalGlobally(agentType) {
 		return InstallResult{Success: true, Path: canonicalDir, CanonicalPath: canonicalDir, Mode: mode}
 	}
-	if checkProjectRoot && shouldSkipProjectAgentSymlink(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot) {
+	if checkProjectRoot && ShouldSkipProjectAgentDir(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot) {
 		return InstallResult{
 			Success: true, Path: canonicalDir, CanonicalPath: canonicalDir, Mode: mode,
 			Skipped: true, SkipReason: SkipReasonMissingAgentProjectDirectory,
@@ -804,6 +818,15 @@ func installFilesForAgent(installName string, files []InstallFile, agentType Age
 	}
 
 	if mode == InstallModeCopy {
+		if kind == filesKindBlob && ShouldSkipProjectAgentDir(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot) {
+			return InstallResult{
+				Success:    true,
+				Path:       agentDir,
+				Mode:       InstallModeCopy,
+				Skipped:    true,
+				SkipReason: SkipReasonMissingAgentProjectDirectory,
+			}
+		}
 		if err := cleanAndCreateDirectory(agentDir); err != nil {
 			return failResult(agentDir, mode, err)
 		}
@@ -814,7 +837,7 @@ func installFilesForAgent(installName string, files []InstallFile, agentType Age
 	}
 
 	linksAgentDir := !(opts.Global && ReadsCanonicalGlobally(agentType)) &&
-		!(kind == filesKindBlob && shouldSkipProjectAgentSymlink(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot))
+		!(kind == filesKindBlob && ShouldSkipProjectAgentDir(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot))
 	if err := assertNotCategoryDir(canonicalDir); err != nil {
 		return failResult(agentDir, mode, err)
 	}

@@ -753,6 +753,12 @@ func isFromRequest(e LocalSkillLockEntry, r FieldRemoteRequest) bool {
 	return e.Via != "" && e.Source == projectLockSource(r.Parsed) && e.Ref == r.Parsed.Ref
 }
 
+func selectsLockedSkill(selected, name string, e LocalSkillLockEntry) bool {
+	// A renamed skill is requested by the name its source uses (#2722).
+	sourceName := nonEmpty(e.SkillName, name)
+	return SanitizeName(selected) == SanitizeName(sourceName) || selected == path.Base(path.Dir(e.SkillPath))
+}
+
 func requestsLockedSkill(r FieldRemoteRequest, name string, e LocalSkillLockEntry) bool {
 	if !isFromRequest(e, r) {
 		return false
@@ -760,15 +766,70 @@ func requestsLockedSkill(r FieldRemoteRequest, name string, e LocalSkillLockEntr
 	if len(r.Skills) == 0 {
 		return true
 	}
-	// A renamed skill is requested by the name its source uses (#2722).
-	sourceName := nonEmpty(e.SkillName, name)
-	folder := path.Base(path.Dir(e.SkillPath))
 	for _, s := range r.Skills {
-		if SanitizeName(s) == SanitizeName(sourceName) || s == folder {
+		if selectsLockedSkill(s, name, e) {
 			return true
 		}
 	}
 	return false
+}
+
+// atLockedCommits splits a remote request into one fetch per locked commit SHA
+// so `sync --frozen-lockfile` restores the exact pinned revisions (#2776).
+func atLockedCommits(r FieldRemoteRequest, lock LocalSkillLockFile) []FieldRemoteRequest {
+	type lockedEntry struct {
+		name  string
+		entry LocalSkillLockEntry
+	}
+	var entries []lockedEntry
+	for _, name := range keysOf(lock.Skills) {
+		e := lock.Skills[name]
+		if isFromRequest(e, r) {
+			entries = append(entries, lockedEntry{name: name, entry: e})
+		}
+	}
+	allLocked := true
+	for _, sel := range r.Skills {
+		matched := false
+		for _, le := range entries {
+			if selectsLockedSkill(sel, le.name, le.entry) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			allLocked = false
+			break
+		}
+	}
+	if len(entries) == 0 || !allLocked {
+		return []FieldRemoteRequest{r}
+	}
+	var commitOrder []string
+	groups := map[string][]lockedEntry{}
+	for _, le := range entries {
+		c := le.entry.Commit
+		if _, ok := groups[c]; !ok {
+			commitOrder = append(commitOrder, c)
+		}
+		groups[c] = append(groups[c], le)
+	}
+	out := make([]FieldRemoteRequest, 0, len(commitOrder))
+	for _, c := range commitOrder {
+		g := groups[c]
+		req := r
+		req.Parsed = r.Parsed
+		if c != "" {
+			req.Parsed.Ref = c
+		}
+		skills := make([]string, len(g))
+		for i, le := range g {
+			skills[i] = nonEmpty(le.entry.SkillName, le.name)
+		}
+		req.Skills = skills
+		out = append(out, req)
+	}
+	return out
 }
 
 func isRemoteInstalled(r FieldRemoteRequest, lock LocalSkillLockFile, cwd string) bool {
@@ -1170,7 +1231,9 @@ func runSync(opts SyncOptions, cwd string, stdout, stderr io.Writer) int {
 			if a == "eve" {
 				m = InstallModeCopy
 			}
-			res := InstallSkillForAgent(s.Skill, a, InstallOptions{Cwd: cwd, Mode: m})
+			// A copy has no shared .agents/skills copy to fall back on, so sync
+			// keeps creating the agent's directory for it (#2847).
+			res := InstallSkillForAgent(s.Skill, a, InstallOptions{Cwd: cwd, Mode: m, CreateMissingAgentRoot: m == InstallModeCopy})
 			results = append(results, syncResult{s.Name, s.PackageName, Agents[a].DisplayName, res.CanonicalPath, res.Error, res.Success})
 		}
 	}
@@ -1211,10 +1274,26 @@ func runSync(opts SyncOptions, cwd string, stdout, stderr io.Writer) int {
 		}
 		return ""
 	}
+	type remoteFetch struct {
+		request FieldRemoteRequest
+		toFetch FieldRemoteRequest
+	}
+	var fetches []remoteFetch
 	for _, r := range remoteReqs {
+		expanded := []FieldRemoteRequest{r}
+		if frozen {
+			expanded = atLockedCommits(r, lock)
+		}
+		for _, tf := range expanded {
+			fetches = append(fetches, remoteFetch{request: r, toFetch: tf})
+		}
+	}
+	for _, item := range fetches {
+		r := item.request
+		toFetch := item.toFetch
 		label := projectLockSource(r.Parsed)
-		parsed := r.Parsed
-		fetched, ferr := syncFetch(SourceRequest{Source: label, Parsed: &parsed, Skills: r.Skills, Yes: true, Cwd: cwd})
+		parsed := toFetch.Parsed
+		fetched, ferr := syncFetch(SourceRequest{Source: label, Parsed: &parsed, Skills: toFetch.Skills, Yes: true, Cwd: cwd})
 		if ferr != nil || fetched == nil {
 			if ferr == nil {
 				ferr = errors.New("no skills found")
@@ -1227,9 +1306,9 @@ func runSync(opts SyncOptions, cwd string, stdout, stderr io.Writer) int {
 		var selected []FetchedSkill
 		for _, found := range fetched.Skills {
 			sourceSanitized := SanitizeName(found.Name)
-			if len(r.Skills) > 0 {
+			if len(toFetch.Skills) > 0 {
 				wanted := false
-				for _, w := range r.Skills {
+				for _, w := range toFetch.Skills {
 					if strings.EqualFold(w, found.Name) || SanitizeName(w) == sourceSanitized || w == filepath.Base(found.Path) {
 						wanted = true
 					}

@@ -292,6 +292,7 @@ func TestInstallSkillForAgent_EveStripsFrontmatter(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "src")
 	_ = os.MkdirAll(dir, 0o755)
 	_ = os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: eve-skill\ndescription: d\nallowed-tools: Bash\nversion: 2\n---\n\nBody\n"), 0o644)
+	_ = os.MkdirAll(filepath.Join(cwd, "agent"), 0o755)
 	res := InstallSkillForAgent(Skill{Name: "eve-skill", Path: dir}, "eve", InstallOptions{Cwd: cwd, Mode: InstallModeCopy})
 	if !res.Success {
 		t.Fatalf("result: %+v", res)

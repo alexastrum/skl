@@ -77,6 +77,7 @@ const (
 	CodeBrokenSymlink         = "SKILLS_BROKEN_SYMLINK"
 	CodeLockMissingSourceURL  = "SKILLS_LOCK_MISSING_SOURCE_URL"
 	CodeInvalidLocalLock      = "SKILLS_INVALID_LOCAL_LOCK"
+	CodeInvalidGlobalLock     = "SKILLS_INVALID_GLOBAL_LOCK"
 	CodeLocalLockBusy         = "SKILLS_LOCAL_LOCK_BUSY"
 	CodeSymlinkOutsideSkill   = "SKILLS_SYMLINK_OUTSIDE_SKILL"
 	CodeSymlinkCycle          = "SKILLS_SYMLINK_CYCLE"
@@ -478,6 +479,16 @@ func ErrLockMissingSourceURL(skill string) *DiagnosticError {
 func ErrInvalidLocalLockFile(path, reason string) *DiagnosticError {
 	return Diagnosticf(CodeInvalidLocalLock, "Invalid %s: %s. Fix or delete the file, then retry.", path, reason).
 		WithCause(ErrInvalidLocalLock)
+}
+
+// ErrInvalidGlobalLockFile reports a malformed .skill-lock.json (#2779).
+func ErrInvalidGlobalLockFile(path, reason string) *DiagnosticError {
+	return Diagnosticf(CodeInvalidGlobalLock, "Invalid %s: %s. Fix or delete the file, then retry.", path, reason)
+}
+
+// ErrNoTargetAgents reports that no target agent supports the requested scope (#2801).
+func ErrNoTargetAgents() *DiagnosticError {
+	return NewDiagnostic(CodeNoTargetAgents, "No target agents resolved for this operation", "")
 }
 
 // ErrLocalLockBusy reports a timeout waiting on the skills-lock.json companion lock file (#2750).

@@ -2,7 +2,7 @@
 
 `skl` supports 79 agent environments (see `AllAgentTypes` in `src/skl/types.go`). It evaluates the local filesystem and environment variables to detect installed agents, routing and linking skills dynamically.
 
-We track the original TypeScript `skills` npm package (vercel-labs/skills v1.9.0) command for command, flag for flag, and platform for platform. The skl version mirrors the tracked upstream release with the major version set to 0 (skills 1.9.0 is skl 0.9.0). When you sync with a new upstream release, bump both `upstreamVersion` and `version` in `main.go`; `TestVersionMirrorsUpstream` fails if they drift. The intentional divergences are listed at the end of this file; everything else should match upstream byte for byte where output is compared (lockfiles, diagnostics, `--json`).
+We track the original TypeScript `skills` npm package (vercel-labs/skills v1.9.1) command for command, flag for flag, and platform for platform. The skl version mirrors the tracked upstream release with the major version set to 0 (skills 1.9.1 is skl 0.9.1). When you sync with a new upstream release, bump both `upstreamVersion` and `version` in `main.go`; `TestVersionMirrorsUpstream` fails if they drift. The intentional divergences are listed at the end of this file; everything else should match upstream byte for byte where output is compared (lockfiles, diagnostics, `--json`).
 
 ### Antigravity mapping
 
@@ -93,7 +93,7 @@ For Windows platforms, compiling natively in CI or cross-compiling on macOS/Linu
 
 Each of these is marked with an `// Intentional divergence:` comment at the point in the code where it happens. Do not "fix" them back to upstream behavior without updating this list.
 
-| Area | Upstream (v1.9.0) | `skl` | Where |
+| Area | Upstream (v1.9.1) | `skl` | Where |
 | :--- | :--- | :--- | :--- |
 | Antigravity install detection | Only `~/.gemini/antigravity` marks Antigravity as installed. | `~/.gemini/config` or `~/.gemini/antigravity` does. | `types.go` (`antigravity.DetectInstalled`) |
 | Terminal escape stripping | `CONTROL_RE` leaves a lone `ESC` (0x1b) in place. | `StripTerminalEscapes` also removes a lone `ESC`, since it can still start a sequence in the terminal that prints it. | `types.go` |

@@ -23,6 +23,7 @@ var agentNameToType = map[string]AgentType{
 	"cursor":          "cursor",
 	"cursor-cli":      "cursor",
 	"claude":          "claude-code",
+	"claude-code":     "claude-code",
 	"cowork":          "claude-code",
 	"devin":           "universal",
 	"replit":          "replit",
@@ -151,9 +152,19 @@ func GetDetectedAgentName() string {
 
 // GetAgentType maps a detected agent name to the corresponding skl AgentType.
 // Returns ("", false) when the agent name cannot be mapped.
+//
+// @vercel/detect-agent passes AI_AGENT through as-is, and some agents append a
+// version (Claude Code sets `claude-code_2-1-326_agent`), so the part before the
+// first `_` is tried when the full name has no match (#2846).
 func GetAgentType(agentName string) (AgentType, bool) {
-	t, ok := agentNameToType[agentName]
-	return t, ok
+	if t, ok := agentNameToType[agentName]; ok {
+		return t, true
+	}
+	if i := strings.IndexByte(agentName, '_'); i > 0 {
+		t, ok := agentNameToType[agentName[:i]]
+		return t, ok
+	}
+	return "", false
 }
 
 // IsCIWithEnv reports whether the given environment represents a CI runner (matching src/ci.ts).

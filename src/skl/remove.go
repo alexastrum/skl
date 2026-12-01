@@ -199,7 +199,10 @@ func FindGloballyTrackedSkills(selected []string, cwd string) ([]string, error) 
 	if err != nil {
 		return nil, err
 	}
-	global, _ := ReadSkillLock()
+	global, err := ReadSkillLock()
+	if err != nil {
+		return nil, err
+	}
 	globalNames := map[string]bool{}
 	for k := range global.Skills {
 		globalNames[SanitizeName(k)] = true
@@ -275,11 +278,29 @@ func RemoveInstalledSkills(skills []string, opts RemoveInstalledOptions) []Remov
 		cwd, _ = os.Getwd()
 	}
 	isGlobal := opts.Global
-	targets := opts.TargetAgents
-	if len(targets) == 0 {
+	supportsScope := func(a AgentType) bool {
+		cfg, ok := Agents[a]
+		return ok && (!isGlobal || cfg.GlobalSkillsDir != "")
+	}
+	rawTargets := opts.TargetAgents
+	if len(rawTargets) == 0 {
 		for _, k := range sortedAgentKeys() {
-			targets = append(targets, AgentType(k))
+			rawTargets = append(rawTargets, AgentType(k))
 		}
+	}
+	var targets []AgentType
+	for _, a := range rawTargets {
+		if supportsScope(a) {
+			targets = append(targets, a)
+		}
+	}
+	if len(targets) == 0 {
+		results := make([]RemoveSkillResult, 0, len(skills))
+		msg := FormatError(ErrNoTargetAgents())
+		for _, skillName := range skills {
+			results = append(results, RemoveSkillResult{Skill: skillName, Success: false, Error: msg})
+		}
+		return results
 	}
 	var projectLock *LocalSkillLockFile
 	if !isGlobal {
@@ -328,6 +349,13 @@ func RemoveInstalledSkills(skills []string, opts RemoveInstalledOptions) []Remov
 				if err != nil {
 					continue
 				}
+				// An agent's skills directory may itself be a symlink to the canonical
+				// directory (e.g. ~/.gemini/config/skills -> ~/.agents/skills). In that
+				// case the entry is a real directory, not a symlink, and removing it
+				// recursively would delete the canonical skill through the parent link (#2804).
+				if st.Mode()&os.ModeSymlink == 0 && isSameDir(p, canonicalPath) {
+					continue
+				}
 				if !isGlobal && st.Mode()&os.ModeSymlink == 0 && isUnmanagedProjectDir(p, cwd, lockEntry) {
 					msg := FormatError(ErrRemoveUnmanagedDirKept(p))
 					if opts.OnWarn != nil {
@@ -345,7 +373,7 @@ func RemoveInstalledSkills(skills []string, opts RemoveInstalledOptions) []Remov
 
 		stillUsed := false
 		for _, a := range DetectInstalledAgents(cwd) {
-			if a == AgentUniversal || containsAgent(targets, a) {
+			if a == AgentUniversal || !supportsScope(a) || containsAgent(targets, a) {
 				continue
 			}
 			if _, err := os.Lstat(GetInstallPath(skillName, a, isGlobal, cwd)); err == nil {
@@ -365,7 +393,12 @@ func RemoveInstalledSkills(skills []string, opts RemoveInstalledOptions) []Remov
 		}
 		updateLock := !opts.SkipLockfile && !stillUsed
 		if isGlobal {
-			gl, _ := ReadSkillLock()
+			gl, err := ReadSkillLock()
+			if err != nil {
+				res.Success, res.Error = false, FormatError(err)
+				results = append(results, res)
+				continue
+			}
 			key := lockKeyFor(skillName, keysOf(gl.Skills))
 			if e, ok := gl.Skills[key]; ok {
 				res.Source, res.SourceType, res.SkillName = nonEmpty(e.Source, "local"), nonEmpty(e.SourceType, "local"), e.SkillName
@@ -441,7 +474,10 @@ func removeSelection(skillNames []string, opts RemoveOptions, cwd string, onWarn
 	installed = ScanInstalledSkillNames(opts.Global, cwd, onWarn)
 	sourceByKey := map[string]string{}
 	if opts.Global {
-		gl, _ := ReadSkillLock()
+		gl, gerr := ReadSkillLock()
+		if gerr != nil {
+			return nil, nil, nil, gerr
+		}
 		for k, e := range gl.Skills {
 			sourceByKey[k] = e.Source
 		}

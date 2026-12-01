@@ -88,7 +88,7 @@ type UpdateCheckOptions struct {
 	Cwd    string
 	// ReportOutdated, when set (check mode), is called for each skill with an
 	// update instead of installing it; nothing on disk or in lock files changes.
-	ReportOutdated func(name string)
+	ReportOutdated func(name, compareURL string)
 	Stdout         io.Writer
 	Stdin          io.Reader
 	Errors         []*DiagnosticError
@@ -577,7 +577,7 @@ func processDownloadUpdates(opts *UpdateCheckOptions, items []downloadItem, glob
 				continue
 			}
 			if opts.ReportOutdated != nil {
-				opts.ReportOutdated(it.name)
+				opts.ReportOutdated(it.name, "")
 				continue
 			}
 			fmt.Fprintf(w, "%sUpdating %s...%s\n", ansiText, SanitizeMetadata(it.name), ansiReset)
@@ -794,7 +794,7 @@ func processWellKnownUpdates(opts *UpdateCheckOptions, bases []string, groups ma
 		if len(r.changed) > 0 {
 			if opts.ReportOutdated != nil {
 				for _, name := range r.changed {
-					opts.ReportOutdated(name)
+					opts.ReportOutdated(name, "")
 				}
 			} else {
 				pending = append(pending, pendingSource{base, groups[base], r.changed})
@@ -914,11 +914,14 @@ func fetchGlobalSource(e SkillLockEntry, lockedSkillPaths []string, cwd string) 
 }
 
 // UpdateGlobalSkills checks (and unless in check mode, reinstalls) skills tracked
-// in the global lock.
-func UpdateGlobalSkills(opts *UpdateCheckOptions) (success, fail, checked int) {
+// in the global lock. It returns SKILLS_INVALID_GLOBAL_LOCK errors (#2779).
+func UpdateGlobalSkills(opts *UpdateCheckOptions) (success, fail, checked int, err error) {
 	w := opts.out()
 	cwd := opts.cwd()
-	lock, _ := ReadSkillLock()
+	lock, err := ReadSkillLock()
+	if err != nil {
+		return 0, 0, 0, err
+	}
 	if len(lock.Skills) == 0 {
 		if len(opts.Skills) == 0 {
 			fmt.Fprintf(w, "%sNo global skills tracked in lock file.%s\n", ansiDim, ansiReset)
@@ -1089,30 +1092,22 @@ func UpdateGlobalSkills(opts *UpdateCheckOptions) (success, fail, checked int) {
 	}
 
 	checked = len(checkable) + len(skipped) + otherCount
-	switch {
-	case len(checkable) == 0 && len(skipped) == 0 && otherCount == 0:
+	if len(checkable) == 0 && len(skipped) == 0 && otherCount == 0 {
 		if len(opts.Skills) == 0 {
 			fmt.Fprintf(w, "%sNo global skills to check.%s\n", ansiDim, ansiReset)
 		}
-		return success, fail, 0
-	case len(checkable) == 0 && len(skipped) == 0:
-		if !otherChanged {
+		return success, fail, 0, nil
+	}
+	if len(updates) == 0 {
+		if !otherChanged && len(skipped) == 0 {
 			fmt.Fprintf(w, "%s✓ All global skills are up to date%s\n", ansiText, ansiReset)
 		}
-		return
-	case len(checkable) == 0:
 		printSkippedSkills(w, skipped)
-		return
-	case len(updates) == 0:
-		// Upstream returns here without listing the skipped skills.
-		if !otherChanged {
-			fmt.Fprintf(w, "%s✓ All global skills are up to date%s\n", ansiText, ansiReset)
-		}
 		return
 	}
 	if opts.ReportOutdated != nil {
 		for _, u := range updates {
-			opts.ReportOutdated(u.name)
+			opts.ReportOutdated(u.name, "")
 		}
 		printSkippedSkills(w, skipped)
 		return
@@ -1390,7 +1385,8 @@ func UpdateProjectSkills(opts *UpdateCheckOptions) (success, fail, found int, er
 			}
 			locked := asLockedSkill(current.Skill, s.name, s.entry.SkillName)
 			hash, _ := SourceSkillHash(locked)
-			if skillPath == s.entry.SkillPath && hash == s.entry.ComputedHash && onDisk[s.name] {
+			changed := skillPath != s.entry.SkillPath || hash != s.entry.ComputedHash
+			if !changed && onDisk[s.name] {
 				upToDate++
 				// Pin a lock written before commits were recorded, so restores stop following the branch (#2735).
 				if commit != "" && s.entry.Commit == "" && opts.ReportOutdated == nil {
@@ -1399,7 +1395,11 @@ func UpdateProjectSkills(opts *UpdateCheckOptions) (success, fail, found int, er
 				continue
 			}
 			if opts.ReportOutdated != nil {
-				opts.ReportOutdated(s.name)
+				compareURL := ""
+				if changed {
+					compareURL = BuildGitHubCompareURL(cloneSources[i], s.entry.Commit, commit)
+				}
+				opts.ReportOutdated(s.name, compareURL)
 				continue
 			}
 			fmt.Fprintf(w, "%sUpdating %s...%s\n", ansiText, SanitizeMetadata(s.name), ansiReset)
@@ -1491,9 +1491,12 @@ func runUpdate(args []string, mode UpdateMode, cwd string, stdout, stderr io.Wri
 	outdated := 0
 	if mode == UpdateModeCheck {
 		opts.Yes = true
-		opts.ReportOutdated = func(name string) {
+		opts.ReportOutdated = func(name, compareURL string) {
 			outdated++
 			fmt.Fprintf(stdout, "%s↑ %s has an update%s\n", ansiText, SanitizeMetadata(name), ansiReset)
+			if compareURL != "" {
+				fmt.Fprintf(stdout, "  Repository changes: %s\n", compareURL)
+			}
 		}
 	}
 	scope, ok := ResolveUpdateScope(&opts)
@@ -1513,7 +1516,11 @@ func runUpdate(args []string, mode UpdateMode, cwd string, stdout, stderr io.Wri
 		if both {
 			fmt.Fprintf(stdout, "%sGlobal Skills%s\n", ansiBold, ansiReset)
 		}
-		s, f, c := UpdateGlobalSkills(&opts)
+		s, f, c, err := UpdateGlobalSkills(&opts)
+		if err != nil {
+			fmt.Fprintf(stderr, "Error: %s\n", FormatError(err))
+			return 1
+		}
 		totalSuccess, totalFail, totalFound = totalSuccess+s, totalFail+f, totalFound+c
 		if both {
 			fmt.Fprintln(stdout)
