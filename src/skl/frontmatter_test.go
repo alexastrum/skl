@@ -4,8 +4,11 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestParseFrontmatter(t *testing.T) {
@@ -276,5 +279,96 @@ func TestParseSkillMdRefusesEscapingSymlink(t *testing.T) {
 	}
 	if s, err := ParseSkillMd(filepath.Join(linkedDir, "SKILL.md"), true); err != nil || s == nil || s.Name != "ok" {
 		t.Errorf("ParseSkillMd(via symlinked dir) = (%v, %v)", s, err)
+	}
+}
+
+func TestFrontmatterAndSanitizeFastPathParity(t *testing.T) {
+	fmCases := []string{
+		"name: simple\ndescription: Plain description with [brackets], {braces}, a & b, a * b, foo:bar, foo#bar\n",
+		"name: \"quoted\"\ndescription: 'single quoted'\nuser-invocable: true\ninternal: false\n",
+		"name: empty-q\ndescription: \"\"\n",
+		"name: yes\ndescription: no\n",
+		"name: True\ndescription: Null\n",
+		"name: dup\nname: dup2\n",
+		"name: nested\nmetadata:\n  author: samber\n  version: \"1.2.3\"\n  internal: true\n",
+		"name: nested-empty\nmetadata:\ndescription: after\n",
+		"name: nested-deep\nmetadata:\n  a:\n    b: c\n",
+		"name: inline-comment\ndescription: hello # comment\n",
+		"name: colon-space\ndescription: a: b\n",
+		"name: trailing-colon\ndescription: trailing:\n",
+		"name: escaped\ndescription: \"line1\\nline2\"\n",
+		"name: single-esc\ndescription: 'it''s'\n",
+		"name: multi-quoted\ndescription: \"a\" \"b\"\n",
+		"name: unicode\ndescription: café 🦀\n",
+		"name: tab\ndescription: a\tb\n",
+		"name: folded\ndescription: >\n  line one\n  line two\n",
+		"name: list\ntags:\n  - a\n  - b\n",
+		"name: continuation\ndescription: first line\n  second line\n",
+		"name: 123\ndescription: 4.56\n",
+		"name: doc-end\n...\ndescription: ignored\n",
+	}
+	for i, fm := range fmCases {
+		raw := "---\n" + fm + "---\nbody"
+		got, _, gotErr := ParseFrontmatter(raw)
+		want := make(map[string]interface{})
+		wantErr := yaml.Unmarshal([]byte(strings.TrimSuffix(fm, "\n")), &want)
+		if (gotErr != nil) != (wantErr != nil) {
+			t.Errorf("case %d (%q): err=%v, wantErr=%v", i, fm, gotErr, wantErr)
+			continue
+		}
+		if wantErr == nil && !reflect.DeepEqual(got, want) {
+			t.Errorf("case %d (%q): got=%#v, want=%#v", i, fm, got, want)
+		}
+	}
+
+	// Verify against every real SKILL.md shipped in this repo's .agents/skills (if present).
+	matches, _ := filepath.Glob(filepath.Join("..", "..", ".agents", "skills", "*", "SKILL.md"))
+	for _, p := range matches {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		got, _, gotErr := ParseFrontmatter(string(b))
+		trimmed := strings.TrimPrefix(string(b), utf8BOM)
+		if idx := strings.Index(trimmed[4:], "\n---"); idx >= 0 {
+			fmText := strings.ReplaceAll(trimmed[4:4+idx], "\r\n", "\n")
+			want := make(map[string]interface{})
+			wantErr := yaml.Unmarshal([]byte(fmText), &want)
+			if (gotErr != nil) != (wantErr != nil) || (wantErr == nil && !reflect.DeepEqual(got, want)) {
+				t.Errorf("%s: fast-path mismatch got=(%#v,%v) want=(%#v,%v)", p, got, gotErr, want, wantErr)
+			}
+		}
+	}
+
+	// SanitizeName parity against the original regex implementation.
+	nonAlnum := regexp.MustCompile(`[^a-z0-9._]+`)
+	leadTrail := regexp.MustCompile(`^[.\-]+|[.\-]+$`)
+	refSanitize := func(s string) string {
+		out := leadTrail.ReplaceAllString(nonAlnum.ReplaceAllString(strings.ToLower(s), "-"), "")
+		if len(out) > 255 {
+			out = out[:255]
+		}
+		if out == "" {
+			return "unnamed-skill"
+		}
+		return out
+	}
+	for _, s := range []string{
+		"", ".", "..", "---", ".-.", "golang-benchmark", "golang--benchmark",
+		"My Skill: v2.0!", ".hidden", "trail.", "a_b.c-d", "\u212aelvin",
+		"café-🦀-test", strings.Repeat("a", 300), strings.Repeat("a", 254) + "--b",
+		"..." + strings.Repeat("x", 260) + "...", "\xff\xfeabc\x80",
+	} {
+		if got, want := SanitizeName(s), refSanitize(s); got != want {
+			t.Errorf("SanitizeName(%q) = %q, want %q", s, got, want)
+		}
+	}
+
+	// SetFrontmatterName parity with extra dashes and CRLF.
+	raw := "\uFEFF---\r\nname: old\r\n  continued\r\ndescription: keep\r\n----\r\nstill-body\r\n---\r\n# Body"
+	got := SetFrontmatterName(raw, "true")
+	want := "\uFEFF---\r\nname: \"true\"\r\ndescription: keep\r\n----\r\nstill-body\r\n---\r\n# Body"
+	if got != want {
+		t.Errorf("SetFrontmatterName mismatch:\ngot:  %q\nwant: %q", got, want)
 	}
 }
