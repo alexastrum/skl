@@ -2805,16 +2805,6 @@ func decodeOrderedJSON(dec *json.Decoder) (interface{}, error) {
 	return nil, fmt.Errorf("invalid JSON delimiter %v", delim)
 }
 
-// toOrderedJSON converts a Go value to ordered JSON values via encoding/json, so struct
-// fields keep their declaration order and omitempty rules apply.
-func toOrderedJSON(v interface{}) (interface{}, error) {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	return parseOrderedJSON(data)
-}
-
 // isJSArrayIndexKey reports whether k is a canonical array index ("0".."4294967294"), which
 // JavaScript objects enumerate before all other string keys, in ascending numeric order.
 func isJSArrayIndexKey(k string) bool {

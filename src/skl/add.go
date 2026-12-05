@@ -584,22 +584,6 @@ type addPlan struct {
 	conflicts       map[int]map[int]*categoryConflict
 }
 
-func findCategoryConflict(skillName string, target InstallTarget, global bool, mode InstallMode, cwd string) *categoryConflict {
-	agentPath := GetTargetInstallPath(skillName, target, global, cwd)
-	if skills := FindCategoryDirSkills(agentPath); len(skills) > 0 {
-		return &categoryConflict{path: agentPath, skills: skills}
-	}
-	if mode != InstallModeCopy {
-		canonicalPath := GetCanonicalPath(skillName, global, cwd)
-		if !PathsOverlap(agentPath, canonicalPath) {
-			if skills := FindCategoryDirSkills(canonicalPath); len(skills) > 0 {
-				return &categoryConflict{path: canonicalPath, skills: skills}
-			}
-		}
-	}
-	return nil
-}
-
 func buildCategoryConflicts(units []addUnit, targets []InstallTarget, global bool, mode InstallMode, cwd string) map[int]map[int]*categoryConflict {
 	var out map[int]map[int]*categoryConflict
 	if len(units) == 0 || len(targets) == 0 {

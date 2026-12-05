@@ -47,33 +47,20 @@ var sourceAliases = map[string]string{
 }
 
 var (
-	spWindowsDriveRe   = regexp.MustCompile(`^[a-zA-Z]:[/\\]`)
 	spSSHGitRe         = regexp.MustCompile(`(?i)^ssh://.+\.git(?:$|[/?])`)
 	spHTTPGitRe        = regexp.MustCompile(`(?i)^https?://.+\.git(?:$|[/?])`)
 	spGitHubRepoPathRe = regexp.MustCompile(`^/[^/]+/[^/]+(?:\.git)?(?:/tree/[^/]+(?:/.*)?)?/?$`)
 	spGitLabRepoPathRe = regexp.MustCompile(`^/.+?/[^/]+(?:\.git)?(?:/-/tree/[^/]+(?:/.*)?)?/?$`)
-	spShorthandLikeRe  = regexp.MustCompile(`^([^/]+)/([^/]+)(?:/(.+)|@(.+))?$`)
-	spVersionPinRe     = regexp.MustCompile(`^v?\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
-	spCommitSHARe      = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 	spGitHubArtifactRe = regexp.MustCompile(`^/[^/]+/[^/]+/(?:archive/|raw/|releases/(?:download/|latest/download/))`)
 	spGitLabArtifactRe = regexp.MustCompile(`/-/(?:archive|raw)/`)
 	spSSHTreeRe        = regexp.MustCompile(`^git@([^:]+):([^/]+)/([^/]+?)(?:\.git)?/tree/([^/]+)(?:/(.+))?$`)
-	spPathOnHostRe     = regexp.MustCompile(`(?i)^(?:https?://)?([^/?#]*)([^?#]*)`)
-	spHostUserRe       = regexp.MustCompile(`^[^@]*@`)
-	spHostPortRe       = regexp.MustCompile(`:\d*$`)
-	spGHTreePathOnHost = regexp.MustCompile(`^/([^/]+)/([^/]+)/tree/([^/]+)(?:/(.+?))?/?$`)
-	spGHRepoOnHost     = regexp.MustCompile(`^/([^/]+)/([^/]+)`)
 	spGLTreePathRe     = regexp.MustCompile(`^(https?)://([^/]+)/(.+?)/-/tree/([^/]+)/(.+)`)
 	spGLTreeRe         = regexp.MustCompile(`^(https?)://([^/]+)/(.+?)/-/tree/([^/]+)$`)
-	spGLRepoOnHost     = regexp.MustCompile(`^/(.+?)(?:\.git)?/?$`)
 	spMirroredPrefixRe = regexp.MustCompile(`(?i)^(/(?:.*?/)?(?:https?://?)?(?:www\.)?(github|gitlab)\.com)(/.*)$`)
 	spMirroredGHTailRe = regexp.MustCompile(`^(/[^/]+/[^/]+?)(?:\.git)?(?:/tree/([^/]+)(?:/(.+?))?)?/?$`)
 	spMirroredGLTailRe = regexp.MustCompile(`^(/[^/]+(?:/[^/]+)*?/[^/]+?)(?:\.git)?(?:/-/tree/([^/]+)(?:/(.+?))?)?/?$`)
 	spGHFullNameRe     = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`)
-	spAtSkillRe        = regexp.MustCompile(`^([^/]+)/([^/@]+)@(.+)$`)
-	spShorthandRe      = regexp.MustCompile(`^([^/]+)/([^/]+)(?:/(.+?))?/?$`)
 	spAzureVersionRe   = regexp.MustCompile(`(?i)^(?:GB|GT)(.+)$`)
-	spGitSuffixRe      = regexp.MustCompile(`\.git$`)
 )
 
 // GetGitHubHost returns the GitHub host for shorthand sources: GH_HOST when it
