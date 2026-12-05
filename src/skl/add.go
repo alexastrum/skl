@@ -602,10 +602,61 @@ func findCategoryConflict(skillName string, target InstallTarget, global bool, m
 
 func buildCategoryConflicts(units []addUnit, targets []InstallTarget, global bool, mode InstallMode, cwd string) map[int]map[int]*categoryConflict {
 	var out map[int]map[int]*categoryConflict
+	if len(units) == 0 || len(targets) == 0 {
+		return nil
+	}
+	cwd = installCwd(cwd)
+	canonicalBase := GetCanonicalSkillsDir(global, cwd)
+	// Precompute per-target base dirs once so config.json is read once per plan.
+	targetBases := make([]string, len(targets))
+	for ti, t := range targets {
+		targetBases[ti] = agentBaseDirWithCanonical(t.Agent, global, cwd, t.EveSubagent, canonicalBase)
+	}
+	// Quick check: if a base dir itself does not exist, none of its child paths can be category dirs.
+	baseExists := make(map[string]bool, len(targets)+1)
+	checkBase := func(b string) bool {
+		if ex, ok := baseExists[b]; ok {
+			return ex
+		}
+		_, err := os.Stat(b)
+		ex := err == nil
+		baseExists[b] = ex
+		return ex
+	}
+	canonExists := mode != InstallModeCopy && checkBase(canonicalBase)
+	for _, b := range targetBases {
+		checkBase(b)
+	}
+	catCache := make(map[string]*categoryConflict)
+	cachedConflict := func(base, p string) *categoryConflict {
+		if !baseExists[base] {
+			return nil
+		}
+		if c, ok := catCache[p]; ok {
+			return c
+		}
+		var c *categoryConflict
+		if skills := FindCategoryDirSkills(p); len(skills) > 0 {
+			c = &categoryConflict{path: p, skills: skills}
+		}
+		catCache[p] = c
+		return c
+	}
 	for ui, u := range units {
-		name := addSkillName(u.skill.Skill)
-		for ti, t := range targets {
-			if c := findCategoryConflict(name, t, global, mode, cwd); c != nil {
+		sanitized := SanitizeName(addSkillName(u.skill.Skill))
+		canonicalPath := filepath.Join(canonicalBase, sanitized)
+		var canonConflict *categoryConflict
+		if canonExists {
+			canonConflict = cachedConflict(canonicalBase, canonicalPath)
+		}
+		for ti := range targets {
+			agentBase := targetBases[ti]
+			agentPath := filepath.Join(agentBase, sanitized)
+			c := cachedConflict(agentBase, agentPath)
+			if c == nil && canonConflict != nil && !PathsOverlap(agentPath, canonicalPath) {
+				c = canonConflict
+			}
+			if c != nil {
 				if out == nil {
 					out = make(map[int]map[int]*categoryConflict)
 				}
@@ -632,54 +683,124 @@ type unitResult struct {
 	res    InstallResult
 }
 
-func addExecuteInstall(plan addPlan) []unitResult {
-	var results []unitResult
-	for ui, u := range plan.units {
-		var eligible []InstallTarget
-		for ti, t := range plan.targets {
-			if plan.hasConflict(ui, ti) == nil {
-				eligible = append(eligible, t)
+func addExecuteUnit(plan addPlan, ui int, u addUnit, cwd, canonicalBase string, rootSeed map[string]bool) []unitResult {
+	var eligible []InstallTarget
+	for ti, t := range plan.targets {
+		if plan.hasConflict(ui, ti) == nil {
+			eligible = append(eligible, t)
+		}
+	}
+	batch := newInstallSkillBatch(plan.global, cwd, canonicalBase, rootSeed)
+	// Copy mode has no shared .agents/skills copy to fall back on, so when every
+	// target would be skipped for a missing project directory, create them
+	// instead of installing nowhere (#2058, #2847).
+	createAllRoots := plan.mode == InstallModeCopy && len(eligible) > 0
+	if createAllRoots {
+		for _, t := range eligible {
+			if !shouldSkipProjectAgentDir(t.Agent, plan.global, cwd, plan.explicit[t.Agent], batch) {
+				createAllRoots = false
+				break
 			}
 		}
-		// Copy mode has no shared .agents/skills copy to fall back on, so when every
-		// target would be skipped for a missing project directory, create them
-		// instead of installing nowhere (#2058, #2847).
-		createAllRoots := plan.mode == InstallModeCopy && len(eligible) > 0
-		if createAllRoots {
-			for _, t := range eligible {
-				if !ShouldSkipProjectAgentDir(t.Agent, plan.global, plan.cwd, plan.explicit[t.Agent]) {
-					createAllRoots = false
+	}
+	var renamedPaths map[string]error
+	if u.skill.RenamedFrom != "" {
+		renamedPaths = make(map[string]error, 2)
+	}
+	out := make([]unitResult, 0, len(eligible))
+	for _, t := range eligible {
+		res := installSkillForAgentWithBatch(u.skill.Skill, t.Agent, InstallOptions{
+			Global:                 plan.global,
+			Cwd:                    cwd,
+			Mode:                   plan.mode,
+			EveSubagent:            t.EveSubagent,
+			CreateMissingAgentRoot: createAllRoots || plan.explicit[t.Agent],
+			Verbose:                plan.verbose,
+		}, batch)
+		// A skipped result without a reason means the source is the destination;
+		// never rewrite the user's own copy (#2722).
+		if u.skill.RenamedFrom != "" && res.Success && !(res.Skipped && res.SkipReason == "") {
+			seenPaths := [2]string{}
+			seenN := 0
+			for _, p := range [2]string{res.CanonicalPath, res.Path} {
+				if p == "" || (seenN == 1 && seenPaths[0] == p) {
+					continue
+				}
+				seenPaths[seenN] = p
+				seenN++
+				err, done := renamedPaths[p]
+				if !done {
+					err = SetInstalledSkillName(p, u.skill.Name)
+					renamedPaths[p] = err
+				}
+				if err != nil {
+					res.Success = false
+					res.Error = err.Error()
 					break
 				}
 			}
 		}
-		for _, t := range eligible {
-			res := InstallSkillForAgent(u.skill.Skill, t.Agent, InstallOptions{
-				Global:                 plan.global,
-				Cwd:                    plan.cwd,
-				Mode:                   plan.mode,
-				EveSubagent:            t.EveSubagent,
-				CreateMissingAgentRoot: createAllRoots || plan.explicit[t.Agent],
-				Verbose:                plan.verbose,
-			})
-			// A skipped result without a reason means the source is the destination;
-			// never rewrite the user's own copy (#2722).
-			if u.skill.RenamedFrom != "" && res.Success && !(res.Skipped && res.SkipReason == "") {
-				seenPaths := map[string]bool{}
-				for _, p := range []string{res.CanonicalPath, res.Path} {
-					if p == "" || seenPaths[p] {
-						continue
-					}
-					seenPaths[p] = true
-					if err := SetInstalledSkillName(p, u.skill.Name); err != nil {
-						res.Success = false
-						res.Error = err.Error()
+		out = append(out, unitResult{unit: u, target: t, res: res})
+	}
+	return out
+}
+
+func addExecuteInstall(plan addPlan) []unitResult {
+	if len(plan.units) == 0 {
+		return nil
+	}
+	cwd := installCwd(plan.cwd)
+	canonicalBase := GetCanonicalSkillsDir(plan.global, cwd)
+	rootSeed := probeProjectAgentRoots(plan.targets, plan.global, cwd)
+
+	// Install independent skills concurrently when names do not collide and verbose
+	// stdout ordering is not required.
+	canParallel := !plan.verbose && len(plan.units) > 1
+	if canParallel {
+		seenNames := make(map[string]bool, len(plan.units))
+		for _, u := range plan.units {
+			sn := SanitizeName(addSkillName(u.skill.Skill))
+			if seenNames[sn] {
+				canParallel = false
+				break
+			}
+			seenNames[sn] = true
+		}
+	}
+	// If any target has CreateMissingAgentRoot, avoid concurrent root creation racing
+	// against rootSeed probes of another agent sharing the same root directory.
+	if canParallel && len(plan.explicit) > 0 && !plan.global {
+		for _, t := range plan.targets {
+			if plan.explicit[t.Agent] {
+				if cfg, ok := Agents[t.Agent]; ok && cfg.SkillsDir != ".agents/skills" {
+					if !rootSeed[agentRootSegment(cfg.SkillsDir)] {
+						canParallel = false
 						break
 					}
 				}
 			}
-			results = append(results, unitResult{unit: u, target: t, res: res})
 		}
+	}
+
+	if !canParallel {
+		results := make([]unitResult, 0, len(plan.units)*len(plan.targets))
+		for ui, u := range plan.units {
+			results = append(results, addExecuteUnit(plan, ui, u, cwd, canonicalBase, rootSeed)...)
+		}
+		return results
+	}
+
+	perUnit := make([][]unitResult, len(plan.units))
+	fpMapConcurrent(len(plan.units), localIOConcurrency(len(plan.units)), func(ui int) {
+		perUnit[ui] = addExecuteUnit(plan, ui, plan.units[ui], cwd, canonicalBase, rootSeed)
+	})
+	total := 0
+	for _, s := range perUnit {
+		total += len(s)
+	}
+	results := make([]unitResult, 0, total)
+	for _, s := range perUnit {
+		results = append(results, s...)
 	}
 	return results
 }
@@ -744,11 +865,33 @@ func addGlobalFolderHash(u addUnit) string {
 	return h
 }
 
+type unitKey struct {
+	src  *FetchedSource
+	path string
+	name string
+}
+
+func indexFirstSuccessful(results []unitResult) map[unitKey]*unitResult {
+	m := make(map[unitKey]*unitResult, len(results))
+	for i := range results {
+		r := &results[i]
+		if !r.res.Success {
+			continue
+		}
+		k := unitKey{src: r.unit.src, path: r.unit.skill.Path, name: r.unit.skill.Name}
+		prev, exists := m[k]
+		if !exists || (prev.res.SkipReason == SkipReasonMissingAgentProjectDirectory && r.res.SkipReason != SkipReasonMissingAgentProjectDirectory) {
+			m[k] = r
+		}
+	}
+	return m
+}
+
 // addRecordLocks writes global or project lock entries for every installed unit. It returns
 // the per-skill hashes used and any lock write failures (#2606); download URLs with query
 // strings or credentials are never recorded (#2682).
 func addRecordLocks(plan addPlan, results []unitResult, warn io.Writer) (map[string]string, []lockWriteFailure) {
-	hashes := map[string]string{}
+	hashes := make(map[string]string, len(plan.units))
 	var failures []lockWriteFailure
 	unlockable := map[string][]string{}
 	var unlockableOrder []string
@@ -758,27 +901,88 @@ func addRecordLocks(plan addPlan, results []unitResult, warn io.Writer) (map[str
 		installMode = string(InstallModeCopy)
 	}
 
-	for _, u := range plan.units {
-		installed := addFirstSuccessful(results, u)
-		if installed == nil {
+	firstByUnit := indexFirstSuccessful(results)
+
+	type preparedUnit struct {
+		installed    *unitResult
+		downloadURL  string
+		isUnlockable bool
+		unitHash     string
+		unitHashErr  error
+		globalHash   string
+	}
+	prepared := make([]preparedUnit, len(plan.units))
+	for i, u := range plan.units {
+		inst := firstByUnit[unitKey{src: u.src, path: u.skill.Path, name: u.skill.Name}]
+		if inst == nil {
+			continue
+		}
+		dlURL := u.src.SourceURL
+		if u.src.SourceType == SourceTypeDownload && u.skill.SourceURL != "" {
+			dlURL = u.skill.SourceURL
+		}
+		prepared[i] = preparedUnit{
+			installed:    inst,
+			downloadURL:  dlURL,
+			isUnlockable: u.src.SourceType == SourceTypeDownload && !isLockableDownloadURL(dlURL),
+		}
+	}
+
+	computeOne := func(i int) {
+		p := &prepared[i]
+		if p.installed == nil {
+			return
+		}
+		u := plan.units[i]
+		if p.isUnlockable {
+			if !plan.global {
+				p.unitHash, p.unitHashErr = addUnitHash(u, p.installed)
+			}
+			return
+		}
+		if plan.global {
+			switch u.src.SourceType {
+			case SourceTypeWellKnown:
+			case SourceTypeDownload:
+				p.globalHash, _ = SourceSkillHash(u.skill.Skill)
+			default:
+				p.globalHash = addGlobalFolderHash(u)
+			}
+			// Reuse globalHash when addUnitHash would hash the exact same source directory.
+			if u.src.SourceType == SourceTypeDownload && p.globalHash != "" {
+				p.unitHash = p.globalHash
+			} else if u.src.SourceType == SourceTypeLocal && u.skill.RenamedFrom == "" && u.skill.FolderHash == "" && p.globalHash != "" {
+				p.unitHash = p.globalHash
+			} else {
+				p.unitHash, p.unitHashErr = addUnitHash(u, p.installed)
+			}
+			return
+		}
+		p.unitHash, p.unitHashErr = addUnitHash(u, p.installed)
+	}
+	if len(plan.units) > 1 {
+		fpMapConcurrent(len(plan.units), localIOConcurrency(len(plan.units)), computeOne)
+	} else if len(plan.units) == 1 {
+		computeOne(0)
+	}
+
+	var globalBatch []globalLockMutation
+	var localBatch []localLockMutation
+	for i, u := range plan.units {
+		p := &prepared[i]
+		if p.installed == nil {
 			continue
 		}
 		name := u.skill.Name
 		src := u.src
 
-		downloadURL := src.SourceURL
-		if src.SourceType == SourceTypeDownload && u.skill.SourceURL != "" {
-			downloadURL = u.skill.SourceURL
-		}
-		if src.SourceType == SourceTypeDownload && !isLockableDownloadURL(downloadURL) {
-			if _, ok := unlockable[downloadURL]; !ok {
-				unlockableOrder = append(unlockableOrder, downloadURL)
+		if p.isUnlockable {
+			if _, ok := unlockable[p.downloadURL]; !ok {
+				unlockableOrder = append(unlockableOrder, p.downloadURL)
 			}
-			unlockable[downloadURL] = append(unlockable[downloadURL], name)
-			if !plan.global {
-				if h, err := addUnitHash(u, installed); err == nil {
-					hashes[name] = h
-				}
+			unlockable[p.downloadURL] = append(unlockable[p.downloadURL], name)
+			if !plan.global && p.unitHashErr == nil {
+				hashes[name] = p.unitHash
 			}
 			continue
 		}
@@ -802,36 +1006,33 @@ func addRecordLocks(plan addPlan, results []unitResult, warn io.Writer) (map[str
 				entry.WellKnownDigest = u.skill.WellKnownDigest
 				entry.Ref = ""
 			case SourceTypeDownload:
-				entry.SourceUrl = downloadURL
+				entry.SourceUrl = p.downloadURL
 				entry.SkillPath = u.skill.SkillPath
-				entry.SkillFolderHash, _ = SourceSkillHash(u.skill.Skill)
+				entry.SkillFolderHash = p.globalHash
 				entry.Ref = ""
 			case SourceTypeLocal:
-				entry.SkillFolderHash = addGlobalFolderHash(u)
+				entry.SkillFolderHash = p.globalHash
 			default:
 				entry.Commit = src.Commit
 				entry.SkillPath = u.skill.SkillPath
-				entry.SkillFolderHash = addGlobalFolderHash(u)
+				entry.SkillFolderHash = p.globalHash
 			}
-			if h, err := addUnitHash(u, installed); err == nil {
-				hashes[name] = h
+			if p.unitHashErr == nil {
+				hashes[name] = p.unitHash
 			}
-			if err := AddSkillToLock(name, entry); err != nil {
-				failures = append(failures, lockWriteFailure{name, GetSkillLockPath(), err})
-			}
+			globalBatch = append(globalBatch, globalLockMutation{name: name, entry: entry})
 			continue
 		}
 
-		hash, err := addUnitHash(u, installed)
-		if err != nil {
+		if p.unitHashErr != nil {
 			continue
 		}
-		hashes[name] = hash
+		hashes[name] = p.unitHash
 		entry := LocalSkillLockEntry{
 			Source:       src.Source,
 			SourceType:   src.SourceType,
 			SkillName:    u.skill.RenamedFrom,
-			ComputedHash: hash,
+			ComputedHash: p.unitHash,
 			InstallMode:  installMode,
 		}
 		switch src.SourceType {
@@ -839,7 +1040,7 @@ func addRecordLocks(plan addPlan, results []unitResult, warn io.Writer) (map[str
 			entry.SourceUrl = src.SourceURL
 			entry.WellKnownDigest = u.skill.WellKnownDigest
 		case SourceTypeDownload:
-			entry.SourceUrl = downloadURL
+			entry.SourceUrl = p.downloadURL
 			entry.SkillPath = u.skill.SkillPath
 		case SourceTypeLocal:
 			// Local skills carry no repo path.
@@ -855,8 +1056,23 @@ func addRecordLocks(plan addPlan, results []unitResult, warn io.Writer) (map[str
 			entry.Subagents = append([]string{}, plan.subagents...)
 		}
 		entry.Via = plan.via
-		if err := AddSkillToLocalLock(name, entry, plan.cwd); err != nil {
-			failures = append(failures, lockWriteFailure{name, GetLocalLockPath(plan.cwd), err})
+		localBatch = append(localBatch, localLockMutation{name: name, entry: entry})
+	}
+
+	if len(globalBatch) > 0 {
+		if err := addSkillsToLock(globalBatch); err != nil {
+			lockPath := GetSkillLockPath()
+			for _, it := range globalBatch {
+				failures = append(failures, lockWriteFailure{it.name, lockPath, err})
+			}
+		}
+	}
+	if len(localBatch) > 0 {
+		if err := addSkillsToLocalLock(localBatch, plan.cwd); err != nil {
+			lockPath := GetLocalLockPath(plan.cwd)
+			for _, it := range localBatch {
+				failures = append(failures, lockWriteFailure{it.name, lockPath, err})
+			}
 		}
 	}
 

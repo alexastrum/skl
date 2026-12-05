@@ -366,19 +366,31 @@ func reinstallSkill(skill Skill, global bool, cwd, installMode string, subagents
 	}
 	ok := false
 	var failed []string
+	batch := newInstallSkillBatch(global, cwd, "", nil)
+	var renamedPaths map[string]error
+	if skill.RenamedFrom != "" {
+		renamedPaths = make(map[string]error, 2)
+	}
 	for _, t := range targets {
-		res := InstallSkillForAgent(skill, t.Agent, InstallOptions{
-			Global: global, Cwd: cwd, Mode: mode, EveSubagent: t.EveSubagent,
+		res := installSkillForAgentWithBatch(skill, t.Agent, InstallOptions{
+			Global: global, Cwd: batch.cwd, Mode: mode, EveSubagent: t.EveSubagent,
 			CreateMissingAgentRoot: hasSub && t.Agent == "eve",
-		})
+		}, batch)
 		if skill.RenamedFrom != "" && res.Success && !(res.Skipped && res.SkipReason == "") {
-			seenPaths := map[string]bool{}
-			for _, p := range []string{res.CanonicalPath, res.Path} {
-				if p == "" || seenPaths[p] {
+			seenPaths := [2]string{}
+			seenN := 0
+			for _, p := range [2]string{res.CanonicalPath, res.Path} {
+				if p == "" || (seenN == 1 && seenPaths[0] == p) {
 					continue
 				}
-				seenPaths[p] = true
-				if err := SetInstalledSkillName(p, skill.Name); err != nil {
+				seenPaths[seenN] = p
+				seenN++
+				err, done := renamedPaths[p]
+				if !done {
+					err = SetInstalledSkillName(p, skill.Name)
+					renamedPaths[p] = err
+				}
+				if err != nil {
 					res.Success = false
 					res.Error = err.Error()
 					break

@@ -82,14 +82,26 @@ func isExcludedEntry(name string, isDir bool) bool {
 // isExcludedInstallPath applies isExcludedEntry to every segment of a relative path,
 // so in-memory installs drop the same files CopySkillDirectory skips.
 func isExcludedInstallPath(rel string) bool {
-	var parts []string
-	for _, p := range strings.FieldsFunc(rel, func(r rune) bool { return r == '/' || r == '\\' }) {
-		if p != "" {
-			parts = append(parts, p)
+	n := len(rel)
+	i := 0
+	for i < n {
+		for i < n && (rel[i] == '/' || rel[i] == '\\') {
+			i++
 		}
-	}
-	for i, p := range parts {
-		if isExcludedEntry(p, i < len(parts)-1) {
+		if i >= n {
+			break
+		}
+		start := i
+		for i < n && rel[i] != '/' && rel[i] != '\\' {
+			i++
+		}
+		seg := rel[start:i]
+		// Check whether another non-empty segment follows (making seg a directory).
+		j := i
+		for j < n && (rel[j] == '/' || rel[j] == '\\') {
+			j++
+		}
+		if isExcludedEntry(seg, j < n) {
 			return true
 		}
 	}
@@ -97,8 +109,11 @@ func isExcludedInstallPath(rel string) bool {
 }
 
 func installAbsClean(p string) string {
+	if filepath.IsAbs(p) {
+		return filepath.Clean(p)
+	}
 	if abs, err := filepath.Abs(p); err == nil {
-		return filepath.Clean(abs)
+		return abs
 	}
 	return filepath.Clean(p)
 }
@@ -122,18 +137,39 @@ func pathsOverlap(a, b string) bool {
 	return PathsOverlap(a, b)
 }
 
+func agentRootSegment(skillsDir string) string {
+	s := filepath.ToSlash(skillsDir)
+	if i := strings.IndexByte(s, '/'); i >= 0 {
+		return s[:i]
+	}
+	return s
+}
+
 // ShouldSkipProjectAgentDir reports whether a project-scoped install should skip
 // creating/writing a non-universal agent's project directory when that directory
 // does not already exist in cwd (#2058, #2847).
 func ShouldSkipProjectAgentDir(agentType AgentType, isGlobal bool, cwd string, createMissingAgentRoot bool) bool {
+	return shouldSkipProjectAgentDir(agentType, isGlobal, cwd, createMissingAgentRoot, nil)
+}
+
+func shouldSkipProjectAgentDir(agentType AgentType, isGlobal bool, cwd string, createMissingAgentRoot bool, batch *installSkillBatch) bool {
 	agent, ok := Agents[agentType]
 	if !ok {
 		return false
 	}
-	if isGlobal || IsUniversalAgent(agentType) || createMissingAgentRoot || agent.CreateProjectSkillsDirByDefault {
+	if isGlobal || agent.SkillsDir == ".agents/skills" || createMissingAgentRoot || agent.CreateProjectSkillsDirByDefault {
 		return false
 	}
-	agentRoot := strings.Split(filepath.ToSlash(agent.SkillsDir), "/")[0]
+	agentRoot := agentRootSegment(agent.SkillsDir)
+	if batch != nil && batch.rootExists != nil {
+		if exists, cached := batch.rootExists[agentRoot]; cached {
+			return !exists
+		}
+		_, err := os.Stat(filepath.Join(cwd, agentRoot))
+		exists := err == nil
+		batch.rootExists[agentRoot] = exists
+		return !exists
+	}
 	_, err := os.Stat(filepath.Join(cwd, agentRoot))
 	return err != nil
 }
@@ -143,6 +179,96 @@ func installCwd(cwd string) string {
 		cwd, _ = os.Getwd()
 	}
 	return cwd
+}
+
+type canonicalKey struct {
+	dir   string
+	mode  InstallMode
+	isEve bool
+}
+
+// installSkillBatch caches per-batch path lookups and tracks canonical skill directories
+// already materialized during a multi-agent install so a symlink-mode install across N
+// agents copies the canonical directory once instead of N times.
+type installSkillBatch struct {
+	cwd            string
+	global         bool
+	canonicalBase  string
+	canonicalReady map[canonicalKey]bool
+	rootExists     map[string]bool
+	evalDirCache   map[string]string
+}
+
+func newInstallSkillBatch(global bool, cwd, canonicalBase string, rootSeed map[string]bool) *installSkillBatch {
+	cwd = installCwd(cwd)
+	if canonicalBase == "" {
+		canonicalBase = GetCanonicalSkillsDir(global, cwd)
+	}
+	roots := make(map[string]bool, len(rootSeed)+8)
+	for k, v := range rootSeed {
+		roots[k] = v
+	}
+	return &installSkillBatch{
+		cwd:            cwd,
+		global:         global,
+		canonicalBase:  canonicalBase,
+		canonicalReady: make(map[canonicalKey]bool, 2),
+		rootExists:     roots,
+		evalDirCache:   make(map[string]string, 8),
+	}
+}
+
+func (b *installSkillBatch) evalDir(dir string) (string, bool) {
+	if b != nil && b.evalDirCache != nil {
+		if realDir, ok := b.evalDirCache[dir]; ok {
+			return realDir, true
+		}
+	}
+	realDir, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return "", false
+	}
+	if b != nil && b.evalDirCache != nil {
+		b.evalDirCache[dir] = realDir
+	}
+	return realDir, true
+}
+
+func (b *installSkillBatch) invalidateRoot(agentType AgentType) {
+	if b == nil || b.rootExists == nil {
+		return
+	}
+	if cfg, ok := Agents[agentType]; ok {
+		delete(b.rootExists, agentRootSegment(cfg.SkillsDir))
+	}
+}
+
+func agentBaseDirWithCanonical(agentType AgentType, global bool, cwd, eveSubagent, canonicalBase string) string {
+	if agentType == AgentUniversal {
+		return canonicalBase
+	}
+	if global {
+		if ReadsCanonicalGlobally(agentType) {
+			return canonicalBase
+		}
+	} else if IsUniversalAgent(agentType) {
+		return canonicalBase
+	}
+	if agentType == "eve" && eveSubagent != "" {
+		return GetEveSubagentSkillsDir(eveSubagent, cwd)
+	}
+	agent, ok := Agents[agentType]
+	if !ok {
+		return ""
+	}
+	if global {
+		if agent.GlobalSkillsDir == "" {
+			home, _ := os.UserHomeDir()
+			return filepath.Join(home, agent.SkillsDir)
+		}
+		return ResolvePath(agent.GlobalSkillsDir, cwd)
+	}
+	return filepath.Join(installCwd(cwd), agent.SkillsDir)
 }
 
 // GetAgentBaseDir returns the directory an agent reads skills from. Universal agents use
@@ -222,12 +348,8 @@ func IsSkillInstalled(skillName string, agentType AgentType, global bool, cwd st
 	return err == nil
 }
 
-// FindCategoryDirSkills checks whether targetPath is a category directory: a real
-// directory without its own SKILL.md whose immediate subdirectories contain SKILL.md (#2723).
-// Returns the nested skill subdirectory names, or nil if targetPath is safe to replace.
-func FindCategoryDirSkills(targetPath string) []string {
-	st, err := os.Lstat(targetPath)
-	if err != nil || !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
+func findCategoryDirSkillsFromLstat(targetPath string, st os.FileInfo) []string {
+	if !st.IsDir() || st.Mode()&os.ModeSymlink != 0 {
 		return nil
 	}
 	if _, err := os.Stat(filepath.Join(targetPath, "SKILL.md")); err == nil {
@@ -246,6 +368,17 @@ func FindCategoryDirSkills(targetPath string) []string {
 	return skills
 }
 
+// FindCategoryDirSkills checks whether targetPath is a category directory: a real
+// directory without its own SKILL.md whose immediate subdirectories contain SKILL.md (#2723).
+// Returns the nested skill subdirectory names, or nil if targetPath is safe to replace.
+func FindCategoryDirSkills(targetPath string) []string {
+	st, err := os.Lstat(targetPath)
+	if err != nil {
+		return nil
+	}
+	return findCategoryDirSkillsFromLstat(targetPath, st)
+}
+
 func assertNotCategoryDir(targetPath string) error {
 	if skills := FindCategoryDirSkills(targetPath); len(skills) > 0 {
 		return ErrCategoryDirConflict(targetPath, skills)
@@ -254,10 +387,12 @@ func assertNotCategoryDir(targetPath string) error {
 }
 
 func cleanAndCreateDirectory(path string) error {
-	if err := assertNotCategoryDir(path); err != nil {
-		return err
+	if st, err := os.Lstat(path); err == nil {
+		if skills := findCategoryDirSkillsFromLstat(path, st); len(skills) > 0 {
+			return ErrCategoryDirConflict(path, skills)
+		}
+		_ = os.RemoveAll(path)
 	}
-	_ = os.RemoveAll(path)
 	return os.MkdirAll(path, 0o755)
 }
 
@@ -283,46 +418,67 @@ func installEvalOr(p string) string {
 // with an absolute target on Windows when symlinks are unavailable). It returns false
 // when the caller must fall back to copying.
 func createSymlink(target, linkPath string) (bool, error) {
+	return createSymlinkWithBatch(target, linkPath, nil)
+}
+
+func createSymlinkWithBatch(target, linkPath string, batch *installSkillBatch) (bool, error) {
 	resolvedTarget := installAbsClean(target)
 	resolvedLinkPath := installAbsClean(linkPath)
-
-	if installEvalOr(resolvedTarget) == installEvalOr(resolvedLinkPath) {
-		return true, nil
-	}
-	if resolveParentSymlinks(target) == resolveParentSymlinks(linkPath) {
+	if resolvedTarget == resolvedLinkPath {
 		return true, nil
 	}
 
-	if err := assertNotCategoryDir(linkPath); err != nil {
-		return false, err
+	targetDir := filepath.Dir(resolvedTarget)
+	parentResolvedTarget := resolvedTarget
+	if realTargetDir, ok := batch.evalDir(targetDir); ok {
+		parentResolvedTarget = filepath.Join(realTargetDir, filepath.Base(resolvedTarget))
 	}
 
-	if info, err := os.Lstat(linkPath); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			// A link that already resolves to target returned above, so this one points
-			// elsewhere or nowhere (#2283).
-			if err := os.Remove(linkPath); err != nil {
-				return false, nil
+	linkDir := filepath.Dir(resolvedLinkPath)
+	realLinkDir, linkDirExists := batch.evalDir(linkDir)
+	if linkDirExists {
+		if parentResolvedTarget == filepath.Join(realLinkDir, filepath.Base(resolvedLinkPath)) {
+			return true, nil
+		}
+		if info, err := os.Lstat(resolvedLinkPath); err == nil {
+			if installEvalOr(resolvedTarget) == installEvalOr(resolvedLinkPath) {
+				return true, nil
 			}
-		} else if err := os.RemoveAll(linkPath); err != nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				// A link that already resolves to target returned above, so this one points
+				// elsewhere or nowhere (#2283).
+				if err := os.Remove(resolvedLinkPath); err != nil {
+					return false, nil
+				}
+			} else {
+				if skills := findCategoryDirSkillsFromLstat(resolvedLinkPath, info); len(skills) > 0 {
+					return false, ErrCategoryDirConflict(linkPath, skills)
+				}
+				if err := os.RemoveAll(resolvedLinkPath); err != nil {
+					return false, nil
+				}
+			}
+		}
+	} else {
+		if parentResolvedTarget == resolvedLinkPath {
+			return true, nil
+		}
+		if err := os.MkdirAll(linkDir, 0o755); err != nil {
 			return false, nil
+		}
+		// A relative link is resolved from the directory it physically lives in, so compute it
+		// from the fully resolved linkDir. linkDir can itself be a symlink, e.g. ~/.claude/skills
+		// pointing into a dotfiles repo (#2283).
+		if rd, ok := batch.evalDir(linkDir); ok {
+			realLinkDir = rd
+		} else {
+			realLinkDir = linkDir
 		}
 	}
 
-	linkDir := filepath.Dir(linkPath)
-	if err := os.MkdirAll(linkDir, 0o755); err != nil {
-		return false, nil
-	}
-	// A relative link is resolved from the directory it physically lives in, so compute it
-	// from the fully resolved linkDir. linkDir can itself be a symlink, e.g. ~/.claude/skills
-	// pointing into a dotfiles repo (#2283).
-	realLinkDir, err := filepath.EvalSymlinks(linkDir)
-	if err != nil {
-		realLinkDir = linkDir
-	}
 	// Resolve only the target's parents: when the target is itself a link (link mode,
 	// sync), the agent link must point at it, not at whatever it points to.
-	rel, err := filepath.Rel(realLinkDir, resolveParentSymlinks(resolvedTarget))
+	rel, err := filepath.Rel(realLinkDir, parentResolvedTarget)
 	if err != nil {
 		rel = resolvedTarget
 	}
@@ -347,27 +503,26 @@ func installWarnf(format string, args ...interface{}) {
 // skipped (#2652), broken links are skipped, directory cycles are cut, executable modes
 // are preserved, and metadata.json/.git/__pycache__/__pypackages__ are excluded.
 func CopySkillDirectory(src, dest string, agentType AgentType, verbose bool) error {
-	return copySkillDirectory(src, dest, agentType, verbose, "", nil)
+	return copySkillDirectoryRoot(src, dest, agentType, verbose, false)
 }
 
-func copySkillDirectory(src, dest string, agentType AgentType, verbose bool, root string, ancestors map[string]bool) error {
+func copySkillDirectoryRoot(src, dest string, agentType AgentType, verbose bool, destFresh bool) error {
 	realSrc, err := filepath.EvalSymlinks(src)
 	if err != nil {
 		return err
 	}
 	realSrc = installAbsClean(realSrc)
-	if root == "" {
-		root = realSrc
-	}
+	ancestors := make(map[string]bool, 4)
+	return copySkillDirectory(src, realSrc, dest, agentType, verbose, realSrc, ancestors, destFresh)
+}
+
+func copySkillDirectory(src, realSrc, dest string, agentType AgentType, verbose bool, root string, ancestors map[string]bool, destFresh bool) error {
 	if ancestors[realSrc] {
 		installWarnf("Skipping symlink that creates a directory cycle: %s", src)
 		return nil
 	}
-	branch := make(map[string]bool, len(ancestors)+1)
-	for k := range ancestors {
-		branch[k] = true
-	}
-	branch[realSrc] = true
+	ancestors[realSrc] = true
+	defer delete(ancestors, realSrc)
 
 	if err := os.MkdirAll(dest, 0o755); err != nil {
 		return err
@@ -382,14 +537,16 @@ func copySkillDirectory(src, dest string, agentType AgentType, verbose bool, roo
 
 	for _, entry := range entries {
 		name := entry.Name()
-		if isExcludedEntry(name, entry.IsDir()) {
+		typ := entry.Type()
+		isDir := typ.IsDir()
+		if isExcludedEntry(name, isDir) {
 			continue
 		}
 		srcPath := filepath.Join(src, name)
 		destPath := filepath.Join(dest, name)
-		isDir := entry.IsDir()
+		childReal := ""
 
-		if entry.Type()&os.ModeSymlink != 0 {
+		if typ&os.ModeSymlink != 0 {
 			realTarget, err := filepath.EvalSymlinks(srcPath)
 			if err != nil {
 				installWarnf("Skipping broken symlink: %s", srcPath)
@@ -409,10 +566,13 @@ func copySkillDirectory(src, dest string, agentType AgentType, verbose bool, roo
 			if isDir && isExcludedEntry(name, true) {
 				continue
 			}
+			childReal = realTarget
+		} else if isDir {
+			childReal = filepath.Join(realSrc, name)
 		}
 
 		if isDir {
-			if err := copySkillDirectory(srcPath, destPath, agentType, verbose, root, branch); err != nil {
+			if err := copySkillDirectory(srcPath, childReal, destPath, agentType, verbose, root, ancestors, destFresh); err != nil {
 				return err
 			}
 			continue
@@ -429,7 +589,7 @@ func copySkillDirectory(src, dest string, agentType AgentType, verbose bool, roo
 			continue
 		}
 
-		if err := copyRegularFile(srcPath, destPath, verbose); err != nil {
+		if err := copyRegularFile(srcPath, destPath, verbose, destFresh); err != nil {
 			return err
 		}
 	}
@@ -442,7 +602,7 @@ func isWithinRoot(root, target string) bool {
 
 // copyRegularFile copies the (dereferenced) contents of src to dest and preserves its
 // permission bits so executable scripts stay executable.
-func copyRegularFile(src, dest string, verbose bool) error {
+func copyRegularFile(src, dest string, verbose bool, destFresh bool) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -452,15 +612,22 @@ func copyRegularFile(src, dest string, verbose bool) error {
 	if err != nil {
 		return err
 	}
-	// Replace any existing link at dest instead of writing through it.
-	if li, err := os.Lstat(dest); err == nil && li.Mode()&os.ModeSymlink != 0 {
-		_ = os.Remove(dest)
+	if !destFresh {
+		// Replace any existing link at dest instead of writing through it.
+		if li, err := os.Lstat(dest); err == nil && li.Mode()&os.ModeSymlink != 0 {
+			_ = os.Remove(dest)
+		}
 	}
-	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0o644)
+	perm := info.Mode().Perm()
+	out, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, perm)
 	if err != nil {
 		return err
 	}
 	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	if err := out.Chmod(perm); err != nil {
 		out.Close()
 		return err
 	}
@@ -470,7 +637,7 @@ func copyRegularFile(src, dest string, verbose bool) error {
 	if verbose {
 		fmt.Printf("📄 Created file: %s (%s)\n", dest, formatSize(info.Size()))
 	}
-	return os.Chmod(dest, info.Mode().Perm())
+	return nil
 }
 
 func formatSize(n int64) string {
@@ -563,6 +730,10 @@ func canonicalBaseFor(agentType AgentType, mode InstallMode, opts InstallOptions
 // relative symlink to it; in copy mode it is copied straight into the agent directory; in
 // link mode the canonical directory links to the source itself.
 func InstallSkillForAgent(skill Skill, agentType AgentType, opts InstallOptions) InstallResult {
+	return installSkillForAgentWithBatch(skill, agentType, opts, nil)
+}
+
+func installSkillForAgentWithBatch(skill Skill, agentType AgentType, opts InstallOptions, batch *installSkillBatch) InstallResult {
 	mode := installModeOrDefault(opts.Mode)
 	agent, ok := Agents[agentType]
 	if !ok {
@@ -571,7 +742,14 @@ func InstallSkillForAgent(skill Skill, agentType AgentType, opts InstallOptions)
 	if opts.Global && agent.GlobalSkillsDir == "" {
 		return unsupportedGlobalResult(agent, mode)
 	}
-	cwd := installCwd(opts.Cwd)
+	var cwd, sharedCanonical string
+	if batch != nil {
+		cwd = batch.cwd
+		sharedCanonical = batch.canonicalBase
+	} else {
+		cwd = installCwd(opts.Cwd)
+		sharedCanonical = GetCanonicalSkillsDir(opts.Global, cwd)
+	}
 
 	rawName := skill.Name
 	if rawName == "" {
@@ -579,9 +757,12 @@ func InstallSkillForAgent(skill Skill, agentType AgentType, opts InstallOptions)
 	}
 	skillName := SanitizeName(rawName)
 
-	canonicalBase := canonicalBaseFor(agentType, mode, opts, cwd)
+	agentBase := agentBaseDirWithCanonical(agentType, opts.Global, cwd, opts.EveSubagent, sharedCanonical)
+	canonicalBase := sharedCanonical
+	if agentType == "eve" && mode == InstallModeSymlink {
+		canonicalBase = agentBase
+	}
 	canonicalDir := filepath.Join(canonicalBase, skillName)
-	agentBase := GetAgentBaseDir(agentType, opts.Global, cwd, opts.EveSubagent)
 	agentDir := filepath.Join(agentBase, skillName)
 
 	if !isPathSafe(canonicalBase, canonicalDir) || !isPathSafe(agentBase, agentDir) {
@@ -597,7 +778,7 @@ func InstallSkillForAgent(skill Skill, agentType AgentType, opts InstallOptions)
 	if mode == InstallModeCopy {
 		// Same rule as symlink mode below: don't create a project directory for an
 		// agent the project doesn't use (#2058, #2847).
-		if ShouldSkipProjectAgentDir(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot) {
+		if shouldSkipProjectAgentDir(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot, batch) {
 			return InstallResult{
 				Success:    true,
 				Path:       agentDir,
@@ -606,34 +787,44 @@ func InstallSkillForAgent(skill Skill, agentType AgentType, opts InstallOptions)
 				SkipReason: SkipReasonMissingAgentProjectDirectory,
 			}
 		}
+		if opts.CreateMissingAgentRoot && batch != nil {
+			batch.invalidateRoot(agentType)
+		}
 		if err := cleanAndCreateDirectory(agentDir); err != nil {
 			return failResult(agentDir, mode, err)
 		}
-		if err := CopySkillDirectory(skill.Path, agentDir, agentType, opts.Verbose); err != nil {
+		if err := copySkillDirectoryRoot(skill.Path, agentDir, agentType, opts.Verbose, true); err != nil {
 			return failResult(agentDir, mode, err)
 		}
 		return InstallResult{Success: true, Path: agentDir, Mode: InstallModeCopy}
 	}
 
-	sourceIsCanonical := installAbsClean(skill.Path) == installAbsClean(canonicalDir)
+	absCanonical := installAbsClean(canonicalDir)
+	absAgent := installAbsClean(agentDir)
+	sourceIsCanonical := installAbsClean(skill.Path) == absCanonical
 	if !sourceIsCanonical && pathsOverlap(skill.Path, canonicalDir) {
 		return InstallResult{Success: true, Path: canonicalDir, CanonicalPath: canonicalDir, Mode: mode, Skipped: true}
 	}
-	linksAgentDir := !(opts.Global && ReadsCanonicalGlobally(agentType)) &&
-		!ShouldSkipProjectAgentDir(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot)
-	if !sourceIsCanonical {
+	skipProject := shouldSkipProjectAgentDir(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot, batch)
+	readsCanonGlobal := opts.Global && ReadsCanonicalGlobally(agentType)
+	linksAgentDir := !readsCanonGlobal && !skipProject
+
+	ck := canonicalKey{dir: absCanonical, mode: mode, isEve: agentType == "eve"}
+	alreadyMaterialized := batch != nil && batch.canonicalReady[ck]
+
+	if !sourceIsCanonical && !alreadyMaterialized {
 		if err := assertNotCategoryDir(canonicalDir); err != nil {
 			return failResult(agentDir, mode, err)
 		}
 	}
-	if linksAgentDir {
+	if linksAgentDir && !(alreadyMaterialized && absAgent == absCanonical) {
 		if err := assertNotCategoryDir(agentDir); err != nil {
 			return failResult(agentDir, mode, err)
 		}
 	}
-	if !sourceIsCanonical {
+	if !sourceIsCanonical && !alreadyMaterialized {
 		if mode == InstallModeLink {
-			linked, err := createSymlink(skill.Path, canonicalDir)
+			linked, err := createSymlinkWithBatch(skill.Path, canonicalDir, batch)
 			if err != nil {
 				return failResult(agentDir, mode, err)
 			}
@@ -641,7 +832,7 @@ func InstallSkillForAgent(skill Skill, agentType AgentType, opts InstallOptions)
 				if err := cleanAndCreateDirectory(canonicalDir); err != nil {
 					return failResult(agentDir, mode, err)
 				}
-				if err := CopySkillDirectory(skill.Path, canonicalDir, agentType, opts.Verbose); err != nil {
+				if err := copySkillDirectoryRoot(skill.Path, canonicalDir, agentType, opts.Verbose, true); err != nil {
 					return failResult(agentDir, mode, err)
 				}
 			}
@@ -649,14 +840,20 @@ func InstallSkillForAgent(skill Skill, agentType AgentType, opts InstallOptions)
 			if err := cleanAndCreateDirectory(canonicalDir); err != nil {
 				return failResult(agentDir, mode, err)
 			}
-			if err := CopySkillDirectory(skill.Path, canonicalDir, agentType, opts.Verbose); err != nil {
+			if err := copySkillDirectoryRoot(skill.Path, canonicalDir, agentType, opts.Verbose, true); err != nil {
 				return failResult(agentDir, mode, err)
 			}
 		}
+		if batch != nil {
+			batch.canonicalReady[ck] = true
+		}
 	}
 
-	return linkCanonicalToAgent(canonicalDir, agentDir, agentType, mode, opts, cwd, true, func(dir string) error {
-		return CopySkillDirectory(skill.Path, dir, agentType, opts.Verbose)
+	if opts.CreateMissingAgentRoot && linksAgentDir && batch != nil {
+		batch.invalidateRoot(agentType)
+	}
+	return linkCanonicalToAgentFast(canonicalDir, agentDir, absCanonical, absAgent, readsCanonGlobal, skipProject, mode, opts, batch, func(dir string) error {
+		return copySkillDirectoryRoot(skill.Path, dir, agentType, opts.Verbose, true)
 	})
 }
 
@@ -691,21 +888,27 @@ func SetInstalledSkillName(path, name string) error {
 
 // linkCanonicalToAgent finishes a symlink-mode install once canonicalDir is populated.
 func linkCanonicalToAgent(canonicalDir, agentDir string, agentType AgentType, mode InstallMode, opts InstallOptions, cwd string, checkProjectRoot bool, materialize func(dir string) error) InstallResult {
+	readsCanonGlobal := opts.Global && ReadsCanonicalGlobally(agentType)
+	skipProject := checkProjectRoot && ShouldSkipProjectAgentDir(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot)
+	return linkCanonicalToAgentFast(canonicalDir, agentDir, installAbsClean(canonicalDir), installAbsClean(agentDir), readsCanonGlobal, skipProject, mode, opts, nil, materialize)
+}
+
+func linkCanonicalToAgentFast(canonicalDir, agentDir, absCanonical, absAgent string, readsCanonGlobal, skipProject bool, mode InstallMode, opts InstallOptions, batch *installSkillBatch, materialize func(dir string) error) InstallResult {
 	// Agents that read ~/.agents/skills globally need no extra link (no duplicates in
 	// e.g. ~/.copilot/skills).
-	if opts.Global && ReadsCanonicalGlobally(agentType) {
+	if readsCanonGlobal {
 		return InstallResult{Success: true, Path: canonicalDir, CanonicalPath: canonicalDir, Mode: mode}
 	}
-	if checkProjectRoot && ShouldSkipProjectAgentDir(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot) {
+	if skipProject {
 		return InstallResult{
 			Success: true, Path: canonicalDir, CanonicalPath: canonicalDir, Mode: mode,
 			Skipped: true, SkipReason: SkipReasonMissingAgentProjectDirectory,
 		}
 	}
-	if installAbsClean(canonicalDir) == installAbsClean(agentDir) {
+	if absCanonical == absAgent {
 		return InstallResult{Success: true, Path: agentDir, CanonicalPath: canonicalDir, Mode: mode}
 	}
-	linked, err := createSymlink(canonicalDir, agentDir)
+	linked, err := createSymlinkWithBatch(canonicalDir, agentDir, batch)
 	if err != nil {
 		return failResult(agentDir, mode, err)
 	}
@@ -887,14 +1090,53 @@ func LinkSkillToAgents(skill Skill, agents []AgentType, opts InstallOptions) ([]
 	return InstallSkillToTargets(skill, targets, opts)
 }
 
+func localIOConcurrency(n int) int {
+	if n <= 1 {
+		return 1
+	}
+	limit := runtime.GOMAXPROCS(0)
+	if limit > 12 {
+		limit = 12
+	}
+	if limit < 1 {
+		limit = 1
+	}
+	if n < limit {
+		return n
+	}
+	return limit
+}
+
+func probeProjectAgentRoots(targets []InstallTarget, global bool, cwd string) map[string]bool {
+	if global {
+		return nil
+	}
+	roots := make(map[string]bool, 16)
+	for _, t := range targets {
+		cfg, ok := Agents[t.Agent]
+		if !ok || cfg.SkillsDir == ".agents/skills" || cfg.CreateProjectSkillsDirByDefault {
+			continue
+		}
+		root := agentRootSegment(cfg.SkillsDir)
+		if _, seen := roots[root]; seen {
+			continue
+		}
+		_, err := os.Stat(filepath.Join(cwd, root))
+		roots[root] = err == nil
+	}
+	return roots
+}
+
 // InstallSkillToTargets installs one on-disk skill for each target (agent + optional Eve subagent).
 func InstallSkillToTargets(skill Skill, targets []InstallTarget, opts InstallOptions) ([]AgentInstallResult, error) {
 	results := make([]AgentInstallResult, 0, len(targets))
+	batch := newInstallSkillBatch(opts.Global, opts.Cwd, "", nil)
 	var failures []string
 	for _, t := range targets {
 		o := opts
+		o.Cwd = batch.cwd
 		o.EveSubagent = t.EveSubagent
-		res := InstallSkillForAgent(skill, t.Agent, o)
+		res := installSkillForAgentWithBatch(skill, t.Agent, o, batch)
 		results = append(results, AgentInstallResult{Agent: t.Agent, EveSubagent: t.EveSubagent, Result: res})
 		if !res.Success {
 			failures = append(failures, fmt.Sprintf("%s: %s", agentLabel(t.Agent), res.Error))

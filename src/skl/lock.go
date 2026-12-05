@@ -376,22 +376,37 @@ func WriteSkillLock(lock SkillLockFile) error {
 	return nil
 }
 
-// AddSkillToLock adds or updates a skill in the global lock file.
-func AddSkillToLock(skillName string, entry SkillLockEntry) error {
+type globalLockMutation struct {
+	name  string
+	entry SkillLockEntry
+}
+
+func addSkillsToLock(items []globalLockMutation) error {
+	if len(items) == 0 {
+		return nil
+	}
 	lock, err := ReadSkillLock()
 	if err != nil {
 		return err
 	}
 	now := time.Now().UTC().Format(lockTimestampFormat)
-	existing, ok := lock.Skills[skillName]
-	if ok && existing.InstalledAt != "" {
-		entry.InstalledAt = existing.InstalledAt
-	} else if entry.InstalledAt == "" {
-		entry.InstalledAt = now
+	for _, it := range items {
+		entry := it.entry
+		existing, ok := lock.Skills[it.name]
+		if ok && existing.InstalledAt != "" {
+			entry.InstalledAt = existing.InstalledAt
+		} else if entry.InstalledAt == "" {
+			entry.InstalledAt = now
+		}
+		entry.UpdatedAt = now
+		lock.Skills[it.name] = entry
 	}
-	entry.UpdatedAt = now
-	lock.Skills[skillName] = entry
 	return WriteSkillLock(lock)
+}
+
+// AddSkillToLock adds or updates a skill in the global lock file.
+func AddSkillToLock(skillName string, entry SkillLockEntry) error {
+	return addSkillsToLock([]globalLockMutation{{name: skillName, entry: entry}})
 }
 
 // RemoveSkillFromLock removes a skill from the global lock file.
@@ -832,8 +847,15 @@ func WriteLocalLock(lock LocalSkillLockFile, cwd string) error {
 	})
 }
 
-// AddSkillToLocalLock adds or updates a skill in the local project lock file under the lock (#2750).
-func AddSkillToLocalLock(skillName string, entry LocalSkillLockEntry, cwd string) error {
+type localLockMutation struct {
+	name  string
+	entry LocalSkillLockEntry
+}
+
+func addSkillsToLocalLock(items []localLockMutation, cwd string) error {
+	if len(items) == 0 {
+		return nil
+	}
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
@@ -843,9 +865,16 @@ func AddSkillToLocalLock(skillName string, entry LocalSkillLockEntry, cwd string
 		if err != nil {
 			return err
 		}
-		lock.Skills[skillName] = entry
+		for _, it := range items {
+			lock.Skills[it.name] = it.entry
+		}
 		return writeLocalLockUnlocked(lock, cwd, path)
 	})
+}
+
+// AddSkillToLocalLock adds or updates a skill in the local project lock file under the lock (#2750).
+func AddSkillToLocalLock(skillName string, entry LocalSkillLockEntry, cwd string) error {
+	return addSkillsToLocalLock([]localLockMutation{{name: skillName, entry: entry}}, cwd)
 }
 
 // RemoveSkillFromLocalLock removes a skill from the local project lock file under the lock (#2750).
