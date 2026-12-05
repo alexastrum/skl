@@ -201,6 +201,7 @@ type canonicalKey struct {
 // agents copies the canonical directory once instead of N times.
 type installSkillBatch struct {
 	cwd            string
+	absCwd         string
 	global         bool
 	canonicalBase  string
 	canonicalReady map[canonicalKey]bool
@@ -209,16 +210,26 @@ type installSkillBatch struct {
 }
 
 func newInstallSkillBatch(global bool, cwd, canonicalBase string, rootSeed map[string]bool) *installSkillBatch {
+	return newInstallSkillBatchShared(global, cwd, canonicalBase, rootSeed, false)
+}
+
+func newInstallSkillBatchShared(global bool, cwd, canonicalBase string, rootSeed map[string]bool, shareRoots bool) *installSkillBatch {
 	cwd = installCwd(cwd)
 	if canonicalBase == "" {
 		canonicalBase = GetCanonicalSkillsDir(global, cwd)
 	}
-	roots := make(map[string]bool, len(rootSeed)+8)
-	for k, v := range rootSeed {
-		roots[k] = v
+	var roots map[string]bool
+	if shareRoots && rootSeed != nil {
+		roots = rootSeed
+	} else {
+		roots = make(map[string]bool, len(rootSeed)+8)
+		for k, v := range rootSeed {
+			roots[k] = v
+		}
 	}
 	return &installSkillBatch{
 		cwd:            cwd,
+		absCwd:         installAbsClean(cwd),
 		global:         global,
 		canonicalBase:  canonicalBase,
 		canonicalReady: make(map[canonicalKey]bool, 2),
@@ -249,6 +260,28 @@ func (b *installSkillBatch) invalidateRoot(agentType AgentType) {
 	}
 	if cfg, ok := Agents[agentType]; ok {
 		delete(b.rootExists, agentRootSegment(cfg.SkillsDir))
+	}
+}
+
+func (b *installSkillBatch) markCreatedPath(absPath string) {
+	if b == nil || b.rootExists == nil || b.global {
+		return
+	}
+	if absPath == b.absCwd || !isPathSafeClean(b.absCwd, absPath) {
+		return
+	}
+	rest := absPath[len(b.absCwd):]
+	for len(rest) > 0 && rest[0] == filepath.Separator {
+		rest = rest[1:]
+	}
+	if rest == "" {
+		return
+	}
+	root := agentRootSegment(rest)
+	if strings.IndexByte(rest, '/') >= 0 || (filepath.Separator != '/' && strings.IndexByte(rest, filepath.Separator) >= 0) {
+		b.rootExists[root] = true
+	} else {
+		delete(b.rootExists, root)
 	}
 }
 
@@ -841,11 +874,15 @@ func installSkillForAgentWithBatch(skill Skill, agentType AgentType, opts Instal
 			return failResult(agentDir, mode, err)
 		}
 	}
+	materializedNow := false
 	if !sourceIsCanonical && !alreadyMaterialized {
 		if mode == InstallModeLink {
 			linked, err := createSymlinkWithBatch(skill.Path, canonicalDir, batch)
 			if err != nil {
 				return failResult(agentDir, mode, err)
+			}
+			if batch != nil {
+				batch.markCreatedPath(absCanonical)
 			}
 			if !linked {
 				if err := cleanAndCreateDirectory(canonicalDir); err != nil {
@@ -859,10 +896,14 @@ func installSkillForAgentWithBatch(skill Skill, agentType AgentType, opts Instal
 			if err := cleanAndCreateDirectory(canonicalDir); err != nil {
 				return failResult(agentDir, mode, err)
 			}
+			if batch != nil {
+				batch.markCreatedPath(absCanonical)
+			}
 			if err := copySkillDirectoryRoot(skill.Path, canonicalDir, agentType, opts.Verbose, true); err != nil {
 				return failResult(agentDir, mode, err)
 			}
 		}
+		materializedNow = true
 		if batch != nil {
 			batch.canonicalReady[ck] = true
 		}
@@ -870,6 +911,9 @@ func installSkillForAgentWithBatch(skill Skill, agentType AgentType, opts Instal
 
 	if opts.CreateMissingAgentRoot && linksAgentDir && batch != nil {
 		batch.invalidateRoot(agentType)
+	}
+	if skipProject && (materializedNow || batch != nil) {
+		skipProject = shouldSkipProjectAgentDir(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot, batch)
 	}
 	return linkCanonicalToAgentFast(canonicalDir, agentDir, absCanonical, absAgent, readsCanonGlobal, skipProject, mode, opts, batch, func(dir string) error {
 		return copySkillDirectoryRoot(skill.Path, dir, agentType, opts.Verbose, true)

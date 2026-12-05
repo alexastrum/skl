@@ -456,3 +456,52 @@ func TestInstallSkillForAgent_LinkModeAgentLinkTargetsCanonical(t *testing.T) {
 		t.Error("agent link must resolve to the skill")
 	}
 }
+
+func TestInstallSkillForAgent_EveSymlinkNotSkippedWhenRootCreated(t *testing.T) {
+	instSkipNoSymlinks(t)
+	_, cwd := instTestEnv(t)
+	src := instWriteSkill(t, filepath.Join(t.TempDir(), "src"), "eve-parity")
+
+	// Direct call (no batch): Eve uses agent/skills as canonicalBase in symlink mode,
+	// so materializing canonicalDir creates agent/ before linkCanonicalToAgent checks it.
+	res := InstallSkillForAgent(Skill{Name: "eve-parity", Path: src}, "eve", InstallOptions{Cwd: cwd, Mode: InstallModeSymlink})
+	if !res.Success || res.Skipped {
+		t.Fatalf("direct Eve symlink install = %+v, want Success=true Skipped=false", res)
+	}
+	if !instExists(filepath.Join(cwd, "agent", "skills", "eve-parity", "SKILL.md")) {
+		t.Fatal("expected Eve skill copy under agent/skills/eve-parity")
+	}
+
+	// Batched call via InstallSkillToTargets with fresh project dir (missing agent/).
+	_, cwd2 := instTestEnv(t)
+	results, err := InstallSkillToTargets(Skill{Name: "eve-parity", Path: src}, []InstallTarget{
+		{Agent: "codex"},
+		{Agent: "eve"},
+		{Agent: "windsurf"},
+	}, InstallOptions{Cwd: cwd2, Mode: InstallModeSymlink})
+	if err != nil {
+		t.Fatalf("InstallSkillToTargets: %v", err)
+	}
+	if len(results) != 3 {
+		t.Fatalf("got %d results, want 3", len(results))
+	}
+	if results[1].Result.Skipped {
+		t.Fatalf("batched Eve symlink install was skipped: %+v", results[1].Result)
+	}
+	if !results[2].Result.Skipped || results[2].Result.SkipReason != SkipReasonMissingAgentProjectDirectory {
+		t.Fatalf("windsurf without .windsurf/ should still be skipped, got %+v", results[2].Result)
+	}
+
+	// Batched call with pre-seeded rootExists map (mirrors addExecuteInstall).
+	_, cwd3 := instTestEnv(t)
+	seed := probeProjectAgentRoots([]InstallTarget{{Agent: "codex"}, {Agent: "eve"}, {Agent: "windsurf"}}, false, cwd3)
+	batch := newInstallSkillBatch(false, cwd3, "", seed)
+	eveRes := installSkillForAgentWithBatch(Skill{Name: "eve-parity", Path: src}, "eve", InstallOptions{Cwd: cwd3, Mode: InstallModeSymlink}, batch)
+	if !eveRes.Success || eveRes.Skipped {
+		t.Fatalf("seeded Eve symlink install = %+v, want Success=true Skipped=false", eveRes)
+	}
+	wsRes := installSkillForAgentWithBatch(Skill{Name: "eve-parity", Path: src}, "windsurf", InstallOptions{Cwd: cwd3, Mode: InstallModeSymlink}, batch)
+	if !wsRes.Skipped {
+		t.Fatalf("seeded windsurf install should stay skipped: %+v", wsRes)
+	}
+}

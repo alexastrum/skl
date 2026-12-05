@@ -667,14 +667,14 @@ type unitResult struct {
 	res    InstallResult
 }
 
-func addExecuteUnit(plan addPlan, ui int, u addUnit, cwd, canonicalBase string, rootSeed map[string]bool) []unitResult {
+func addExecuteUnit(plan addPlan, ui int, u addUnit, cwd, canonicalBase string, rootSeed map[string]bool, shareRoots bool) []unitResult {
 	var eligible []InstallTarget
 	for ti, t := range plan.targets {
 		if plan.hasConflict(ui, ti) == nil {
 			eligible = append(eligible, t)
 		}
 	}
-	batch := newInstallSkillBatch(plan.global, cwd, canonicalBase, rootSeed)
+	batch := newInstallSkillBatchShared(plan.global, cwd, canonicalBase, rootSeed, shareRoots)
 	// Copy mode has no shared .agents/skills copy to fall back on, so when every
 	// target would be skipped for a missing project directory, create them
 	// instead of installing nowhere (#2058, #2847).
@@ -766,17 +766,21 @@ func addExecuteInstall(plan addPlan) []unitResult {
 		}
 	}
 
+	if canParallel && plan.mode == InstallModeCopy && !plan.global && len(plan.conflicts) > 0 {
+		canParallel = false
+	}
+
 	if !canParallel {
 		results := make([]unitResult, 0, len(plan.units)*len(plan.targets))
 		for ui, u := range plan.units {
-			results = append(results, addExecuteUnit(plan, ui, u, cwd, canonicalBase, rootSeed)...)
+			results = append(results, addExecuteUnit(plan, ui, u, cwd, canonicalBase, rootSeed, true)...)
 		}
 		return results
 	}
 
 	perUnit := make([][]unitResult, len(plan.units))
 	fpMapConcurrent(len(plan.units), localIOConcurrency(len(plan.units)), func(ui int) {
-		perUnit[ui] = addExecuteUnit(plan, ui, plan.units[ui], cwd, canonicalBase, rootSeed)
+		perUnit[ui] = addExecuteUnit(plan, ui, plan.units[ui], cwd, canonicalBase, rootSeed, false)
 	})
 	total := 0
 	for _, s := range perUnit {
