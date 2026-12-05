@@ -595,9 +595,20 @@ func readFrontmatterPrefix(skillMdPath string) (string, error) {
 	buf := *bp
 	defer fmReadBufPool.Put(bp)
 
-	n, err := io.ReadFull(f, buf)
-	if err != nil && err != io.EOF && err != io.ErrUnexpectedEOF {
+	// Single read first; avoids a second read() syscall when closing "\n---" is in the first 4 KiB.
+	n, err := f.Read(buf)
+	if err != nil && err != io.EOF {
 		return "", err
+	}
+	if n < 8 && err != io.EOF {
+		more, merr := io.ReadFull(f, buf[n:])
+		n += more
+		if merr != nil && merr != io.EOF && merr != io.ErrUnexpectedEOF {
+			return "", merr
+		}
+		if merr == io.EOF || merr == io.ErrUnexpectedEOF {
+			err = io.EOF
+		}
 	}
 	chunk := buf[:n]
 	if bytes.HasPrefix(chunk, []byte(utf8BOM)) {
@@ -614,7 +625,7 @@ func readFrontmatterPrefix(skillMdPath string) (string, error) {
 	if idx := bytes.Index(chunk[openLen:], []byte("\n---")); idx >= 0 {
 		return string(buf[:n]), nil
 	}
-	if err == io.EOF || err == io.ErrUnexpectedEOF {
+	if err == io.EOF {
 		return string(buf[:n]), nil
 	}
 	// Frontmatter exceeds 4 KiB; read the remainder.

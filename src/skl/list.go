@@ -266,6 +266,23 @@ func (c *listDirCache) loadSkills(dir string) *listDirEntry {
 		if typ.IsDir() {
 			realDir = filepath.Join(d.realBase, e.Name())
 		} else if typ&os.ModeSymlink != 0 {
+			// Fast path: 1-syscall Readlink lookup against already-parsed canonical dirs
+			// avoids full EvalSymlinks ancestor traversal on every linked agent skill.
+			if target, lerr := os.Readlink(fullPath); lerr == nil {
+				resolved := target
+				if !filepath.IsAbs(resolved) {
+					resolved = filepath.Clean(filepath.Join(d.realBase, resolved))
+				} else {
+					resolved = filepath.Clean(resolved)
+				}
+				if cached, ok := c.parsedByRealDir[resolved]; ok {
+					d.parsedEntries[i] = cached
+					if cached != nil {
+						d.skillNames[cached.Name] = true
+					}
+					continue
+				}
+			}
 			rd, err := filepath.EvalSymlinks(fullPath)
 			if err != nil {
 				continue
@@ -452,6 +469,17 @@ func ListInstalledSkills(opts ListOptions) ([]InstalledSkill, error) {
 		}
 	}
 	// Fallback: agents not detected but whose skills dir exists (installed with --agent).
+	// On case-sensitive Unix systems, read cwd's top-level entries once to skip stat()ing
+	// ~60 nonexistent agent project roots.
+	var cwdRoots map[string]bool
+	if !isGlobal && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		if entries, err := os.ReadDir(cwd); err == nil {
+			cwdRoots = make(map[string]bool, len(entries))
+			for _, e := range entries {
+				cwdRoots[e.Name()] = true
+			}
+		}
+	}
 	for _, k := range sortedAgentKeys() {
 		a := AgentType(k)
 		if a == AgentUniversal {
@@ -465,6 +493,9 @@ func ListInstalledSkills(opts ListOptions) ([]InstalledSkill, error) {
 		}
 		cfg := Agents[a]
 		if isGlobal && cfg.GlobalSkillsDir == "" {
+			continue
+		}
+		if cwdRoots != nil && !cwdRoots[agentRootSegment(cfg.SkillsDir)] {
 			continue
 		}
 		dir := lcAgentNativeDir(a, isGlobal, cwd)

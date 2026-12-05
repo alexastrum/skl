@@ -1535,6 +1535,14 @@ func DiscoverSkills(basePath, subpath string, opts DiscoverSkillsOptions) ([]Ski
 			walk(child, childReal, maxDepth, depth+1)
 		}
 	}
+	var searchRootEntries map[string]bool
+	if entries, err := os.ReadDir(searchPath); err == nil {
+		searchRootEntries = make(map[string]bool, len(entries))
+		for _, e := range entries {
+			searchRootEntries[strings.ToLower(e.Name())] = true
+		}
+	}
+	searchPrefix := strings.TrimSuffix(searchPath, string(filepath.Separator)) + string(filepath.Separator)
 	seenPriority := make(map[string]bool, len(priority))
 	for _, d := range priority {
 		if seenPriority[d] {
@@ -1548,6 +1556,16 @@ func DiscoverSkills(basePath, subpath string, opts DiscoverSkillsOptions) ([]Ski
 		if d == searchPath {
 			walk(d, realSearchPath, depth, 1)
 			continue
+		}
+		if searchRootEntries != nil && strings.HasPrefix(d, searchPrefix) {
+			rel := d[len(searchPrefix):]
+			topSeg := rel
+			if idx := strings.IndexByte(rel, filepath.Separator); idx >= 0 {
+				topSeg = rel[:idx]
+			}
+			if topSeg != "" && topSeg != "." && topSeg != ".." && !searchRootEntries[strings.ToLower(topSeg)] {
+				continue
+			}
 		}
 		if _, err := os.Stat(d); err != nil {
 			continue

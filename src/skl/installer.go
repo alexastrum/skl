@@ -118,19 +118,28 @@ func installAbsClean(p string) string {
 	return filepath.Clean(p)
 }
 
-// isPathSafe reports whether targetPath equals basePath or lives inside it.
-func isPathSafe(basePath, targetPath string) bool {
-	base := installAbsClean(basePath)
-	target := installAbsClean(targetPath)
+// isPathSafeClean reports whether clean absolute paths base and target satisfy target == base or target inside base without allocating.
+func isPathSafeClean(base, target string) bool {
 	if target == base {
 		return true
 	}
-	return strings.HasPrefix(target, strings.TrimSuffix(base, string(filepath.Separator))+string(filepath.Separator))
+	b := base
+	for len(b) > 0 && b[len(b)-1] == filepath.Separator {
+		b = b[:len(b)-1]
+	}
+	return len(target) > len(b) && target[len(b)] == filepath.Separator && strings.HasPrefix(target, b)
+}
+
+// isPathSafe reports whether targetPath equals basePath or lives inside it.
+func isPathSafe(basePath, targetPath string) bool {
+	return isPathSafeClean(installAbsClean(basePath), installAbsClean(targetPath))
 }
 
 // PathsOverlap reports whether path a is equal to, an ancestor of, or a descendant of path b.
 func PathsOverlap(a, b string) bool {
-	return isPathSafe(a, b) || isPathSafe(b, a)
+	ca := installAbsClean(a)
+	cb := installAbsClean(b)
+	return isPathSafeClean(ca, cb) || isPathSafeClean(cb, ca)
 }
 
 func pathsOverlap(a, b string) bool {
@@ -524,7 +533,13 @@ func copySkillDirectory(src, realSrc, dest string, agentType AgentType, verbose 
 	ancestors[realSrc] = true
 	defer delete(ancestors, realSrc)
 
-	if err := os.MkdirAll(dest, 0o755); err != nil {
+	if destFresh {
+		if err := os.Mkdir(dest, 0o755); err != nil && !os.IsExist(err) {
+			if err := os.MkdirAll(dest, 0o755); err != nil {
+				return err
+			}
+		}
+	} else if err := os.MkdirAll(dest, 0o755); err != nil {
 		return err
 	}
 	if verbose {
@@ -597,7 +612,7 @@ func copySkillDirectory(src, realSrc, dest string, agentType AgentType, verbose 
 }
 
 func isWithinRoot(root, target string) bool {
-	return target == root || strings.HasPrefix(target, strings.TrimSuffix(root, string(filepath.Separator))+string(filepath.Separator))
+	return isPathSafeClean(root, target)
 }
 
 // copyRegularFile copies the (dereferenced) contents of src to dest and preserves its
@@ -765,13 +780,19 @@ func installSkillForAgentWithBatch(skill Skill, agentType AgentType, opts Instal
 	canonicalDir := filepath.Join(canonicalBase, skillName)
 	agentDir := filepath.Join(agentBase, skillName)
 
-	if !isPathSafe(canonicalBase, canonicalDir) || !isPathSafe(agentBase, agentDir) {
+	absCanonBase := installAbsClean(canonicalBase)
+	absCanonical := installAbsClean(canonicalDir)
+	absAgentBase := installAbsClean(agentBase)
+	absAgent := installAbsClean(agentDir)
+	absSkill := installAbsClean(skill.Path)
+
+	if !isPathSafeClean(absCanonBase, absCanonical) || !isPathSafeClean(absAgentBase, absAgent) {
 		return traversalResult(agentDir, mode)
 	}
 
 	// Never install onto (or inside) the source directory, e.g. `skl add ./skills --all`
 	// targeting OpenClaw's project "skills" dir would otherwise delete the source.
-	if pathsOverlap(skill.Path, agentDir) {
+	if isPathSafeClean(absSkill, absAgent) || isPathSafeClean(absAgent, absSkill) {
 		return InstallResult{Success: true, Path: agentDir, Mode: mode, Skipped: true}
 	}
 
@@ -799,10 +820,8 @@ func installSkillForAgentWithBatch(skill Skill, agentType AgentType, opts Instal
 		return InstallResult{Success: true, Path: agentDir, Mode: InstallModeCopy}
 	}
 
-	absCanonical := installAbsClean(canonicalDir)
-	absAgent := installAbsClean(agentDir)
-	sourceIsCanonical := installAbsClean(skill.Path) == absCanonical
-	if !sourceIsCanonical && pathsOverlap(skill.Path, canonicalDir) {
+	sourceIsCanonical := absSkill == absCanonical
+	if !sourceIsCanonical && (isPathSafeClean(absSkill, absCanonical) || isPathSafeClean(absCanonical, absSkill)) {
 		return InstallResult{Success: true, Path: canonicalDir, CanonicalPath: canonicalDir, Mode: mode, Skipped: true}
 	}
 	skipProject := shouldSkipProjectAgentDir(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot, batch)
@@ -1095,8 +1114,8 @@ func localIOConcurrency(n int) int {
 		return 1
 	}
 	limit := runtime.GOMAXPROCS(0)
-	if limit > 12 {
-		limit = 12
+	if limit > 24 {
+		limit = 24
 	}
 	if limit < 1 {
 		limit = 1
