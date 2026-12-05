@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 func TestLockFileOperations(t *testing.T) {
@@ -789,5 +791,108 @@ func TestGetGitRepoTreeHashDelegatesToGetGitTreeHash(t *testing.T) {
 	defer func() { fpGitBinary = orig }()
 	if got := GetGitRepoTreeHash(repoDir, "skills/demo/SKILL.md"); got != "" {
 		t.Errorf("GetGitRepoTreeHash ignored fpGitBinary override, got %q", got)
+	}
+}
+
+func TestLockFastPathParity(t *testing.T) {
+	// 1. marshalPrettyLocalLock byte-for-byte parity vs json.Marshal -> parseOrderedJSONSlow -> writeJSONStringify.
+	locks := []LocalSkillLockFile{
+		{Version: 2, Skills: nil},
+		{Version: 2, Skills: map[string]LocalSkillLockEntry{}},
+		{
+			Version: 2,
+			Skills: map[string]LocalSkillLockEntry{
+				"10": {Source: "a/b", SourceType: "github", ComputedHash: "h10"},
+				"2":  {Source: "c/d", SourceType: "github", ComputedHash: "h2"},
+				"0":  {Source: "e/f", SourceType: "github", ComputedHash: "h0"},
+				"alpha<>&\"\x01\n\u2028\u2029": {
+					Source:          "org/repo\\path",
+					SourceUrl:       "https://example.com/a?b=1&c=2",
+					Ref:             "main",
+					Commit:          "0123456789abcdef0123456789abcdef01234567",
+					SourceType:      "git",
+					SkillPath:       "skills/a/SKILL.md",
+					Version:         "1.2.3",
+					Via:             "pkg",
+					ComputedHash:    "deadbeef",
+					SkillName:       "orig",
+					Subagents:       []string{"sub-1", "sub-2"},
+					WellKnownDigest: "sha256:abc",
+					InstallMode:     "copy",
+				},
+			},
+		},
+	}
+	for i, lock := range locks {
+		got := marshalPrettyLocalLock(lock, true)
+		compact, err := json.Marshal(lock)
+		if err != nil {
+			t.Fatalf("case %d json.Marshal: %v", i, err)
+		}
+		parsed, err := parseOrderedJSONSlow(compact)
+		if err != nil {
+			t.Fatalf("case %d parseOrderedJSONSlow: %v", i, err)
+		}
+		var want bytes.Buffer
+		writeJSONStringify(&want, parsed, "")
+		want.WriteByte('\n')
+		if !bytes.Equal(got, want.Bytes()) {
+			t.Errorf("case %d marshalPrettyLocalLock mismatch:\ngot:\n%s\nwant:\n%s", i, got, want.Bytes())
+		}
+	}
+
+	// 2. parseLocalLockFast rejects case-folded top-level keys even when lowercase appears inside a string.
+	badCase := []byte(`{"VERSION": 2, "skills": {"a": {"source": "x\"version\"y", "sourceType": "github", "computedHash": "h"}}}`)
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, LocalLockFile), badCase, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ReadLocalLock(dir); !errors.Is(err, ErrInvalidLocalLock) {
+		t.Errorf("ReadLocalLock(uppercase VERSION) err = %v, want ErrInvalidLocalLock", err)
+	}
+
+	// 3. utf16CodeUnitLess parity including surrogate pairs vs high BMP code points.
+	refLess := func(a, b string) bool {
+		ua := utf16.Encode([]rune(a))
+		ub := utf16.Encode([]rune(b))
+		n := min(len(ua), len(ub))
+		for i := 0; i < n; i++ {
+			if ua[i] != ub[i] {
+				return ua[i] < ub[i]
+			}
+		}
+		return len(ua) < len(ub)
+	}
+	samples := []string{"", "a", "ab", "a/b", "a_b", "café", "🦀", "\uFF00", "\uE000", "a🦀b", "a\uFF00b", "🫠", "a\xffb"}
+	for _, a := range samples {
+		for _, b := range samples {
+			if got, want := utf16CodeUnitLess(a, b), refLess(a, b); got != want {
+				t.Errorf("utf16CodeUnitLess(%q, %q) = %v, want %v", a, b, got, want)
+			}
+		}
+	}
+
+	// 4. HashSkillFiles streaming CRLF parity against bytes.ReplaceAll.
+	payloads := [][]byte{
+		[]byte("no crlf at all\nline2\n"),
+		[]byte("a\r\nb\r\nc"),
+		[]byte("\r\nleading\r\ntrailing\r\n"),
+		[]byte("\r\r\nmiddle\r\r\nend\r"),
+		[]byte("only\rcr\rbytes"),
+		[]byte("binary\x00with\r\ncrlf\r\n"),
+	}
+	for i, p := range payloads {
+		got := HashSkillFiles([]HashedFile{{Path: `sub\file.txt`, Content: p}})
+		norm := p
+		if bytes.IndexByte(p, 0) < 0 {
+			norm = bytes.ReplaceAll(p, []byte("\r\n"), []byte("\n"))
+		}
+		h := sha256.New()
+		fmt.Fprintf(h, "sub/file.txt\x00%d\x00", len(norm))
+		h.Write(norm)
+		want := hex.EncodeToString(h.Sum(nil))
+		if got != want {
+			t.Errorf("payload %d (%q): got %s, want %s", i, p, got, want)
+		}
 	}
 }
