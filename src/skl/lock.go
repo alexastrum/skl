@@ -409,20 +409,34 @@ func AddSkillToLock(skillName string, entry SkillLockEntry) error {
 	return addSkillsToLock([]globalLockMutation{{name: skillName, entry: entry}})
 }
 
-// RemoveSkillFromLock removes a skill from the global lock file.
-func RemoveSkillFromLock(skillName string) (bool, error) {
+func removeSkillsFromLock(skillNames []string) (int, error) {
+	if len(skillNames) == 0 {
+		return 0, nil
+	}
 	lock, err := ReadSkillLock()
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	if _, ok := lock.Skills[skillName]; !ok {
-		return false, nil
+	removed := 0
+	for _, name := range skillNames {
+		if _, ok := lock.Skills[name]; ok {
+			delete(lock.Skills, name)
+			removed++
+		}
 	}
-	delete(lock.Skills, skillName)
+	if removed == 0 {
+		return 0, nil
+	}
 	if err := WriteSkillLock(lock); err != nil {
-		return false, err
+		return 0, err
 	}
-	return true, nil
+	return removed, nil
+}
+
+// RemoveSkillFromLock removes a skill from the global lock file.
+func RemoveSkillFromLock(skillName string) (bool, error) {
+	n, err := removeSkillsFromLock([]string{skillName})
+	return n > 0, err
 }
 
 // GetSkillFromLock retrieves a single skill entry from the global lock file, or nil if absent.
@@ -877,29 +891,43 @@ func AddSkillToLocalLock(skillName string, entry LocalSkillLockEntry, cwd string
 	return addSkillsToLocalLock([]localLockMutation{{name: skillName, entry: entry}}, cwd)
 }
 
-// RemoveSkillFromLocalLock removes a skill from the local project lock file under the lock (#2750).
-func RemoveSkillFromLocalLock(skillName string, cwd string) (bool, error) {
+func removeSkillsFromLocalLock(skillNames []string, cwd string) (int, error) {
+	if len(skillNames) == 0 {
+		return 0, nil
+	}
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
 	path := GetLocalLockPath(cwd)
-	removed := false
+	removed := 0
 	err := withLocalLock(path, func() error {
 		lock, err := ReadLocalLock(cwd)
 		if err != nil {
 			return err
 		}
-		if _, ok := lock.Skills[skillName]; !ok {
+		count := 0
+		for _, name := range skillNames {
+			if _, ok := lock.Skills[name]; ok {
+				delete(lock.Skills, name)
+				count++
+			}
+		}
+		if count == 0 {
 			return nil
 		}
-		delete(lock.Skills, skillName)
 		if err := writeLocalLockUnlocked(lock, cwd, path); err != nil {
 			return err
 		}
-		removed = true
+		removed = count
 		return nil
 	})
 	return removed, err
+}
+
+// RemoveSkillFromLocalLock removes a skill from the local project lock file under the lock (#2750).
+func RemoveSkillFromLocalLock(skillName string, cwd string) (bool, error) {
+	n, err := removeSkillsFromLocalLock([]string{skillName}, cwd)
+	return n > 0, err
 }
 
 // LockChangeReason explains why recording entry for skillName would mutate skills-lock.json,
