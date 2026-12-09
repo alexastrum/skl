@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -72,10 +73,15 @@ func GetGitHubHost() string {
 	}
 	u, err := url.Parse("https://" + configured)
 	if err != nil || u.Host == "" || u.User != nil || u.Port() != "" ||
+		strings.Contains(u.Host, ":") ||
 		(u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
 		return "github.com"
 	}
-	return strings.ToLower(u.Hostname())
+	host := strings.ToLower(u.Hostname())
+	if host == "" || strings.HasPrefix(host, "-") {
+		return "github.com"
+	}
+	return host
 }
 
 // IsGitHubHost reports whether host is github.com or the configured GH_HOST.
@@ -259,7 +265,7 @@ func looksLikeGitSource(input string) bool {
 	if spIsHTTPURL(input) {
 		if u, err := url.Parse(input); err == nil {
 			p := u.EscapedPath()
-			if IsGitHubHost(u.Host) {
+			if IsGitHubHost(u.Hostname()) {
 				return spGitHubRepoPathRe.MatchString(p)
 			}
 			if strings.EqualFold(u.Hostname(), "gitlab.com") {
@@ -699,7 +705,11 @@ func ParseSource(input string, opts ...ParseSourceOptions) (ParsedSource, error)
 			if len(segs) >= 2 {
 				owner := segs[0]
 				repo := strings.TrimSuffix(segs[1], ".git")
-				out := ParsedSource{Type: SourceTypeGit, URL: parsedURL.Scheme + "://" + parsedURL.Host + "/" + owner + "/" + repo + ".git"}
+				out := ParsedSource{
+					Type:        SourceTypeGit,
+					URL:         parsedURL.Scheme + "://" + parsedURL.Host + "/" + owner + "/" + repo + ".git",
+					SkillFilter: fragmentSkillFilter,
+				}
 				if len(segs) >= 4 && segs[2] == "tree" && segs[3] != "" {
 					out.Ref = segs[3]
 					if len(segs) > 4 {
@@ -720,7 +730,12 @@ func ParseSource(input string, opts ...ParseSourceOptions) (ParsedSource, error)
 	// GitHub SSH URL with branch (#2636).
 	if strings.HasPrefix(input, "git@") {
 		if m := spSSHTreeRe.FindStringSubmatch(input); m != nil && (strings.EqualFold(m[1], "github.com") || strings.EqualFold(m[1], getEnvGHHost())) {
-			out := ParsedSource{Type: SourceTypeGit, URL: "git@" + m[1] + ":" + m[2] + "/" + m[3] + ".git", Ref: m[4]}
+			out := ParsedSource{
+				Type:        SourceTypeGit,
+				URL:         "git@" + m[1] + ":" + m[2] + "/" + m[3] + ".git",
+				Ref:         m[4],
+				SkillFilter: fragmentSkillFilter,
+			}
 			if m[5] != "" {
 				sub, err := SanitizeSubpath(m[5])
 				if err != nil {
@@ -734,10 +749,12 @@ func ParseSource(input string, opts ...ParseSourceOptions) (ParsedSource, error)
 
 	if ghPath, ok := pathOnHost(input, "github.com"); ok {
 		if owner, repo, ref, sub, ok := matchGitHubTreePath(ghPath); ok {
+			repo = strings.TrimSuffix(repo, ".git")
 			out := ParsedSource{
-				Type: SourceTypeGitHub,
-				URL:  "https://github.com/" + owner + "/" + repo + ".git",
-				Ref:  spFirstNonEmpty(ref, fragmentRef),
+				Type:        SourceTypeGitHub,
+				URL:         "https://github.com/" + owner + "/" + repo + ".git",
+				Ref:         spFirstNonEmpty(ref, fragmentRef),
+				SkillFilter: fragmentSkillFilter,
 			}
 			if sub != "" {
 				cleanSub, err := SanitizeSubpath(sub)
@@ -751,9 +768,10 @@ func ParseSource(input string, opts ...ParseSourceOptions) (ParsedSource, error)
 		if owner, repo, ok := matchGitHubRepoPath(ghPath); ok {
 			repo = strings.TrimSuffix(repo, ".git")
 			return ParsedSource{
-				Type: SourceTypeGitHub,
-				URL:  "https://github.com/" + owner + "/" + repo + ".git",
-				Ref:  fragmentRef,
+				Type:        SourceTypeGitHub,
+				URL:         "https://github.com/" + owner + "/" + repo + ".git",
+				Ref:         fragmentRef,
+				SkillFilter: fragmentSkillFilter,
 			}, nil
 		}
 	}
@@ -766,15 +784,18 @@ func ParseSource(input string, opts ...ParseSourceOptions) (ParsedSource, error)
 					return ParsedSource{}, err
 				}
 				return ParsedSource{Type: SourceTypeGitLab,
-					URL: m[1] + "://" + m[2] + "/" + strings.TrimSuffix(m[3], ".git") + ".git",
-					Ref: spFirstNonEmpty(m[4], fragmentRef), Subpath: sub}, nil
+					URL:         m[1] + "://" + m[2] + "/" + strings.TrimSuffix(m[3], ".git") + ".git",
+					Ref:         spFirstNonEmpty(m[4], fragmentRef),
+					Subpath:     sub,
+					SkillFilter: fragmentSkillFilter}, nil
 			}
 		}
 		if m := spGLTreeRe.FindStringSubmatch(input); m != nil && m[2] != "github.com" && m[3] != "" {
 			if _, _, _, isMirror := matchMirroredRepoPath("/" + m[3] + "/-/tree/" + m[4]); !isMirror {
 				return ParsedSource{Type: SourceTypeGitLab,
-					URL: m[1] + "://" + m[2] + "/" + strings.TrimSuffix(m[3], ".git") + ".git",
-					Ref: spFirstNonEmpty(m[4], fragmentRef)}, nil
+					URL:         m[1] + "://" + m[2] + "/" + strings.TrimSuffix(m[3], ".git") + ".git",
+					Ref:         spFirstNonEmpty(m[4], fragmentRef),
+					SkillFilter: fragmentSkillFilter}, nil
 			}
 		}
 	}
@@ -783,7 +804,7 @@ func ParseSource(input string, opts ...ParseSourceOptions) (ParsedSource, error)
 			body := strings.TrimSuffix(glPath[1:], "/")
 			body = strings.TrimSuffix(body, ".git")
 			if strings.Contains(body, "/") {
-				return ParsedSource{Type: SourceTypeGitLab, URL: "https://gitlab.com/" + body + ".git", Ref: fragmentRef}, nil
+				return ParsedSource{Type: SourceTypeGitLab, URL: "https://gitlab.com/" + body + ".git", Ref: fragmentRef, SkillFilter: fragmentSkillFilter}, nil
 			}
 		}
 	}
@@ -867,7 +888,7 @@ func ParseSource(input string, opts ...ParseSourceOptions) (ParsedSource, error)
 		return ParsedSource{Type: SourceTypeWellKnown, URL: input}, nil
 	}
 
-	return ParsedSource{Type: SourceTypeGit, URL: input, Ref: fragmentRef}, nil
+	return ParsedSource{Type: SourceTypeGit, URL: input, Ref: fragmentRef, SkillFilter: fragmentSkillFilter}, nil
 }
 
 func spFirstNonEmpty(vals ...string) string {
@@ -1091,7 +1112,11 @@ func fpOverrideEnv(base []string, overrides ...string) []string {
 	// Later overrides win over earlier ones.
 	seen := map[string]int{}
 	for _, kv := range overrides {
-		k := fpEnvKey(kv[:strings.IndexByte(kv, '=')])
+		i := strings.IndexByte(kv, '=')
+		if i <= 0 {
+			continue
+		}
+		k := fpEnvKey(kv[:i])
 		if idx, ok := seen[k]; ok {
 			out[idx] = kv
 			continue
@@ -1236,6 +1261,9 @@ func fpCloneAtSha(ctx context.Context, cloneURL, sha, dir string, extraEnv []str
 }
 
 func fpTryGhClone(ctx context.Context, repo *fpGitHubRepoInfo, dir, ref string) bool {
+	if strings.HasPrefix(repo.Host, "-") {
+		return false
+	}
 	if _, err := exec.LookPath(fpGhBinary); err != nil {
 		return false
 	}
@@ -1250,6 +1278,9 @@ func fpTryGhClone(ctx context.Context, repo *fpGitHubRepoInfo, dir, ref string) 
 	target := repo.Slug
 	if ghSSHProtocolRe.Match(out) {
 		target = repo.SSHURL
+	}
+	if strings.HasPrefix(target, "-") {
+		return false
 	}
 	// gh forwards flags after "--" to `git clone`; --config applies the same
 	// LFS/longpaths overrides as GitConfigArgs to the clone and checkout.
@@ -1558,14 +1589,13 @@ type NotionDirectory struct {
 
 type fpCappedBuffer struct {
 	buf      bytes.Buffer
-	total    *int64
-	exceeded *bool
+	total    *atomic.Int64
+	exceeded *atomic.Bool
 }
 
 func (c *fpCappedBuffer) Write(p []byte) (int, error) {
-	*c.total += int64(len(p))
-	if *c.total > ntnMaxOutputBytes {
-		*c.exceeded = true
+	if c.total.Add(int64(len(p))) > ntnMaxOutputBytes {
+		c.exceeded.Store(true)
 		return 0, errors.New("ntn output too large")
 	}
 	return c.buf.Write(p)
@@ -1579,14 +1609,14 @@ func RunNtnAPI(args []string) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), ntnTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, fpNtnBinary, args...)
-	var total int64
-	var exceeded bool
+	var total atomic.Int64
+	var exceeded atomic.Bool
 	stdout := &fpCappedBuffer{total: &total, exceeded: &exceeded}
 	stderr := &fpCappedBuffer{total: &total, exceeded: &exceeded}
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	err := cmd.Run()
-	if exceeded {
+	if exceeded.Load() {
 		return "", NewDiagnostic(CodeNotionAPIOutputTooLarge, "ntn api output exceeded 10 MiB", "")
 	}
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
@@ -1831,16 +1861,23 @@ func normalizeNotionSelector(v string) string {
 
 // FilterNotionPacks selects packs by name slug or id ("*" = all).
 func FilterNotionPacks(packs []NotionPack, selectors []string) []NotionPack {
-	want := map[string]bool{}
+	wantSlug := map[string]bool{}
+	wantID := map[string]bool{}
 	for _, s := range selectors {
 		if s == "*" {
 			return packs
 		}
-		want[normalizeNotionSelector(s)] = true
+		if s != "" {
+			wantID[strings.ToLower(s)] = true
+		}
+		if slug := normalizeNotionSelector(s); slug != "" {
+			wantSlug[slug] = true
+		}
 	}
 	var out []NotionPack
 	for _, p := range packs {
-		if want[normalizeNotionSelector(p.Name)] || want[strings.ToLower(p.ID)] {
+		slug := normalizeNotionSelector(p.Name)
+		if (slug != "" && wantSlug[slug]) || (p.ID != "" && wantID[strings.ToLower(p.ID)]) {
 			out = append(out, p)
 		}
 	}
