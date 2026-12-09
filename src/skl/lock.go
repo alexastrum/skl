@@ -367,8 +367,25 @@ func readGlobalLockPath(path string) (SkillLockFile, error) {
 	}
 	lock, ok := decodeGlobalLockFromOrdered(top)
 	if !ok {
-		if err := json.Unmarshal(data, &lock); err != nil {
+		var rawShape map[string]json.RawMessage
+		if err := json.Unmarshal(data, &rawShape); err != nil {
 			return SkillLockFile{}, ErrInvalidGlobalLockFile(path, err.Error())
+		}
+		if err := json.Unmarshal(rawShape["version"], &lock.Version); err != nil {
+			return SkillLockFile{}, ErrInvalidGlobalLockFile(path, err.Error())
+		}
+		if err := json.Unmarshal(rawShape["skills"], &lock.Skills); err != nil {
+			return SkillLockFile{}, ErrInvalidGlobalLockFile(path, err.Error())
+		}
+		if rawDismissed, has := rawShape["dismissed"]; has {
+			if err := json.Unmarshal(rawDismissed, &lock.Dismissed); err != nil {
+				return SkillLockFile{}, ErrInvalidGlobalLockFile(path, err.Error())
+			}
+		}
+		if rawAgents, has := rawShape["lastSelectedAgents"]; has {
+			if err := json.Unmarshal(rawAgents, &lock.LastSelectedAgents); err != nil {
+				return SkillLockFile{}, ErrInvalidGlobalLockFile(path, err.Error())
+			}
 		}
 		if lock.Skills == nil {
 			lock.Skills = make(map[string]SkillLockEntry)
@@ -444,8 +461,6 @@ func decodeGlobalLockFromOrdered(top *jsonObject) (SkillLockFile, bool) {
 						return SkillLockFile{}, false
 					}
 					d.FindSkillsPrompt = b
-				} else if strings.EqualFold(dk, "findSkillsPrompt") {
-					return SkillLockFile{}, false
 				}
 			}
 			lock.Dismissed = d
@@ -469,11 +484,6 @@ func decodeGlobalLockFromOrdered(top *jsonObject) (SkillLockFile, bool) {
 				agents[i] = s
 			}
 			lock.LastSelectedAgents = agents
-		default:
-			if strings.EqualFold(k, "version") || strings.EqualFold(k, "skills") ||
-				strings.EqualFold(k, "dismissed") || strings.EqualFold(k, "lastSelectedAgents") {
-				return SkillLockFile{}, false
-			}
 		}
 	}
 	if lock.Skills == nil {
@@ -517,10 +527,6 @@ func decodeSkillLockEntryOrdered(eo *jsonObject) (SkillLockEntry, bool) {
 		case "updatedAt":
 			dst = &e.UpdatedAt
 		default:
-			// Defer case-folded matches of known keys to encoding/json.
-			if isSkillLockEntryFieldFold(k) {
-				return SkillLockEntry{}, false
-			}
 			continue
 		}
 		if v == nil {
@@ -533,27 +539,6 @@ func decodeSkillLockEntryOrdered(eo *jsonObject) (SkillLockEntry, bool) {
 		*dst = s
 	}
 	return e, true
-}
-
-func isSkillLockEntryFieldFold(k string) bool {
-	switch len(k) {
-	case 3:
-		return strings.EqualFold(k, "ref")
-	case 6:
-		return strings.EqualFold(k, "source") || strings.EqualFold(k, "commit")
-	case 9:
-		return strings.EqualFold(k, "sourceUrl") || strings.EqualFold(k, "skillPath") ||
-			strings.EqualFold(k, "skillName") || strings.EqualFold(k, "updatedAt")
-	case 10:
-		return strings.EqualFold(k, "sourceType") || strings.EqualFold(k, "pluginName")
-	case 11:
-		return strings.EqualFold(k, "installMode") || strings.EqualFold(k, "installedAt")
-	case 13:
-		return strings.EqualFold(k, "sourceBaseUrl")
-	case 15:
-		return strings.EqualFold(k, "skillFolderHash") || strings.EqualFold(k, "wellKnownDigest")
-	}
-	return false
 }
 
 func skillLockEntryToJSONObject(e SkillLockEntry) *jsonObject {
@@ -926,6 +911,9 @@ func parseLocalLockSlow(data []byte, path string) (LocalSkillLockFile, error) {
 	}
 
 	var versionNum float64
+	if bytes.Equal(bytes.TrimSpace(verRaw), []byte("null")) {
+		return LocalSkillLockFile{}, fmt.Errorf("%w: Invalid %s: expected numeric \"version\"", ErrInvalidLocalLock, path)
+	}
 	if err := json.Unmarshal(verRaw, &versionNum); err != nil || versionNum != float64(int(versionNum)) {
 		return LocalSkillLockFile{}, fmt.Errorf("%w: Invalid %s: expected numeric \"version\"", ErrInvalidLocalLock, path)
 	}
@@ -936,7 +924,10 @@ func parseLocalLockSlow(data []byte, path string) (LocalSkillLockFile, error) {
 	}
 
 	var lock LocalSkillLockFile
-	if err := json.Unmarshal(data, &lock); err != nil {
+	if err := json.Unmarshal(verRaw, &lock.Version); err != nil {
+		return LocalSkillLockFile{}, fmt.Errorf("%w: Invalid %s: %v", ErrInvalidLocalLock, path, err)
+	}
+	if err := json.Unmarshal(skillsRaw, &lock.Skills); err != nil {
 		return LocalSkillLockFile{}, fmt.Errorf("%w: Invalid %s: %v", ErrInvalidLocalLock, path, err)
 	}
 	return lock, nil
@@ -1244,7 +1235,7 @@ func ReadLocalLockWithOptions(cwd string, opts ReadLocalLockOptions) (LocalSkill
 	wasLegacy := lock.Version == legacyLocalLockVer
 	if wasLegacy {
 		for name, entry := range lock.Skills {
-			installedDir := filepath.Join(cwd, ".agents", "skills", SanitizeName(name))
+			installedDir := GetCanonicalPath(name, false, cwd)
 			entry.ComputedHash = migrateComputedHash(installedDir, entry.ComputedHash)
 			lock.Skills[name] = entry
 		}
@@ -1290,7 +1281,7 @@ func GetLockedSkillState(skillName string, entry LocalSkillLockEntry, cwd, dir s
 		cwd, _ = os.Getwd()
 	}
 	if dir == "" {
-		dir = filepath.Join(cwd, ".agents", "skills", SanitizeName(skillName))
+		dir = GetCanonicalPath(skillName, false, cwd)
 	}
 	if _, err := os.Stat(filepath.Join(dir, "SKILL.md")); err != nil {
 		return "missing"
@@ -1366,17 +1357,34 @@ func lockJitterMs(max int) int {
 	return int(b[0]) % max
 }
 
+// statWithFileID stats path and eagerly populates its platform file ID so os.SameFile
+// remains valid after path is renamed (on Windows, os.Stat loads file IDs lazily by path).
+func statWithFileID(path string) (os.FileInfo, error) {
+	st, err := os.Stat(path)
+	if err == nil {
+		_ = os.SameFile(st, st)
+	}
+	return st, err
+}
+
 // breakStaleLock removes a stale companion lock file without removing a live one (#2750).
 // Moving it to a unique name lets only one waiter claim it; if another waiter broke it
 // first and a new holder took the lock in between, the moved file is that live lock and
 // is linked back.
 func breakStaleLock(mutexPath string, stale os.FileInfo) {
+	if stale != nil {
+		_ = os.SameFile(stale, stale)
+	}
+	staleData, _ := os.ReadFile(mutexPath)
 	claimed := fmt.Sprintf("%s.%d.%s.stale", mutexPath, os.Getpid(), lockRandomHex(6))
 	if err := os.Rename(mutexPath, claimed); err != nil {
 		return
 	}
-	if moved, err := os.Stat(claimed); err == nil && !moved.ModTime().Equal(stale.ModTime()) {
-		_ = os.Link(claimed, mutexPath)
+	if moved, err := statWithFileID(claimed); err == nil {
+		movedData, _ := os.ReadFile(claimed)
+		if !os.SameFile(moved, stale) || !moved.ModTime().Equal(stale.ModTime()) || !bytes.Equal(movedData, staleData) {
+			_ = os.Link(claimed, mutexPath)
+		}
 	}
 	_ = os.Remove(claimed)
 }
@@ -1393,25 +1401,42 @@ func withLocalLock(lockPath string, fn func() error) error {
 		return fmt.Errorf("create directory %s: %w", filepath.Dir(mutexPath), err)
 	}
 	deadline := time.Now().Add(localLockAcquireTimeout)
+	token := fmt.Sprintf("%d:%s", os.Getpid(), lockRandomHex(8))
+	var ownedInfo os.FileInfo
 	for {
 		f, err := os.OpenFile(mutexPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o666)
 		if err == nil {
+			_, _ = f.WriteString(token)
+			ownedInfo, _ = f.Stat()
+			if ownedInfo != nil {
+				_ = os.SameFile(ownedInfo, ownedInfo)
+			}
 			_ = f.Close()
 			break
 		}
 		if !os.IsExist(err) {
 			return err
 		}
-		if st, statErr := os.Stat(mutexPath); statErr == nil && time.Since(st.ModTime()) > localLockStaleAge {
-			breakStaleLock(mutexPath, st)
-			continue
-		}
 		if !time.Now().Before(deadline) {
 			return ErrLocalLockBusy(mutexPath, err)
 		}
+		if st, statErr := statWithFileID(mutexPath); statErr == nil && time.Since(st.ModTime()) > localLockStaleAge {
+			breakStaleLock(mutexPath, st)
+			continue
+		}
 		time.Sleep(time.Duration(10+lockJitterMs(15)) * time.Millisecond)
 	}
-	defer func() { _ = os.Remove(mutexPath) }()
+	defer func() {
+		if ownedInfo == nil {
+			_ = os.Remove(mutexPath)
+			return
+		}
+		if cur, err := statWithFileID(mutexPath); err == nil && os.SameFile(cur, ownedInfo) {
+			if data, rerr := os.ReadFile(mutexPath); rerr == nil && string(data) == token {
+				_ = os.Remove(mutexPath)
+			}
+		}
+	}()
 	return fn()
 }
 
@@ -1650,7 +1675,7 @@ func IsExcluded(name string, isDir bool) bool {
 // IsExcludedPath reports whether a slash-separated or native relative path inside a skill
 // should be excluded from installation and hashing.
 func IsExcludedPath(relPath string) bool {
-	parts := strings.FieldsFunc(filepath.ToSlash(relPath), func(r rune) bool { return r == '/' })
+	parts := strings.FieldsFunc(strings.ReplaceAll(relPath, `\`, "/"), func(r rune) bool { return r == '/' })
 	if len(parts) == 0 {
 		return false
 	}
@@ -1842,9 +1867,6 @@ func walkSkillFolderFileRefs(skillDir string) ([]skillFolderFileRef, error) {
 			name := entry.Name()
 			typ := entry.Type()
 			isDir := typ.IsDir()
-			if IsExcluded(name, isDir) {
-				continue
-			}
 			fullPath := filepath.Join(dir, name)
 			relPath := prefix + name
 			childReal := ""
@@ -1869,14 +1891,22 @@ func walkSkillFolderFileRefs(skillDir string) ([]skillFolderFileRef, error) {
 					continue
 				}
 				isDir = st.IsDir()
-				if isDir && IsExcluded(name, true) {
+				if !isDir && !st.Mode().IsRegular() {
+					continue
+				}
+				if IsExcluded(name, isDir) {
 					continue
 				}
 				childReal = target
-			} else if isDir {
-				childReal = filepath.Join(realDir, name)
-			} else if !typ.IsRegular() {
-				continue
+			} else {
+				if IsExcluded(name, isDir) {
+					continue
+				}
+				if isDir {
+					childReal = filepath.Join(realDir, name)
+				} else if !typ.IsRegular() {
+					continue
+				}
 			}
 
 			if isDir {
@@ -2030,7 +2060,7 @@ func skillsShExtname(slashPath string) string {
 		base = base[idx+1:]
 	}
 	dot := strings.LastIndexByte(base, '.')
-	if dot == -1 {
+	if dot <= 0 {
 		return ""
 	}
 	ext := base[dot:]

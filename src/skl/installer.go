@@ -73,10 +73,10 @@ var (
 )
 
 func isExcludedEntry(name string, isDir bool) bool {
-	if excludedCopyFiles[name] {
-		return true
+	if isDir {
+		return excludedCopyDirs[name]
 	}
-	return isDir && excludedCopyDirs[name]
+	return excludedCopyFiles[name]
 }
 
 // isExcludedInstallPath applies isExcludedEntry to every segment of a relative path,
@@ -135,15 +135,72 @@ func isPathSafe(basePath, targetPath string) bool {
 	return isPathSafeClean(installAbsClean(basePath), installAbsClean(targetPath))
 }
 
+// resolvePathThroughSymlinksCached resolves symlinks in clean (an absolute clean path)
+// or its deepest existing ancestor, rejoining any non-existent trailing segments.
+func resolvePathThroughSymlinksCached(clean string, batch *installSkillBatch) string {
+	cur := clean
+	var tail []string
+	for {
+		if real, ok := batch.evalDir(cur); ok {
+			out := installAbsClean(real)
+			for i := len(tail) - 1; i >= 0; i-- {
+				out = filepath.Join(out, tail[i])
+			}
+			return out
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append(tail, filepath.Base(cur))
+		cur = parent
+	}
+}
+
+func resolvePathThroughSymlinks(p string) string {
+	return resolvePathThroughSymlinksCached(installAbsClean(p), nil)
+}
+
+// resolveParentThroughSymlinksCached resolves symlinks in clean's ancestor chain while
+// keeping clean's final path component intact, so a leaf symlink targeting src can still
+// be replaced without matching src, whereas a symlinked parent directory aliasing src is caught.
+func resolveParentThroughSymlinksCached(clean string, batch *installSkillBatch) string {
+	parent := filepath.Dir(clean)
+	if parent == clean {
+		return clean
+	}
+	return filepath.Join(resolvePathThroughSymlinksCached(parent, batch), filepath.Base(clean))
+}
+
+func resolveParentThroughSymlinks(p string) string {
+	return resolveParentThroughSymlinksCached(installAbsClean(p), nil)
+}
+
+func sourceOverlapsDest(src, dest string) bool {
+	cSrc := installAbsClean(src)
+	cDest := installAbsClean(dest)
+	if isPathSafeClean(cSrc, cDest) || isPathSafeClean(cDest, cSrc) {
+		return true
+	}
+	rSrc := resolvePathThroughSymlinksCached(cSrc, nil)
+	rDest := resolveParentThroughSymlinksCached(cDest, nil)
+	return isPathSafeClean(rSrc, rDest) || isPathSafeClean(rDest, rSrc)
+}
+
 // PathsOverlap reports whether path a is equal to, an ancestor of, or a descendant of path b.
 func PathsOverlap(a, b string) bool {
 	ca := installAbsClean(a)
 	cb := installAbsClean(b)
-	return isPathSafeClean(ca, cb) || isPathSafeClean(cb, ca)
+	if isPathSafeClean(ca, cb) || isPathSafeClean(cb, ca) {
+		return true
+	}
+	ra := resolveParentThroughSymlinksCached(ca, nil)
+	rb := resolveParentThroughSymlinksCached(cb, nil)
+	return isPathSafeClean(ra, rb) || isPathSafeClean(rb, ra)
 }
 
 func pathsOverlap(a, b string) bool {
-	return PathsOverlap(a, b)
+	return sourceOverlapsDest(a, b)
 }
 
 func agentRootSegment(skillsDir string) string {
@@ -373,15 +430,7 @@ func IsSkillInstalled(skillName string, agentType AgentType, global bool, cwd st
 	if global && agent.GlobalSkillsDir == "" {
 		return false
 	}
-	var base string
-	switch {
-	case global:
-		base = ResolvePath(agent.GlobalSkillsDir, cwd)
-	case agentType == "eve" && eveSubagent != "":
-		base = GetEveSubagentSkillsDir(eveSubagent, cwd)
-	default:
-		base = filepath.Join(installCwd(cwd), agent.SkillsDir)
-	}
+	base := GetAgentBaseDir(agentType, global, cwd, eveSubagent)
 	skillDir := filepath.Join(base, SanitizeName(skillName))
 	if !isPathSafe(base, skillDir) {
 		return false
@@ -587,9 +636,6 @@ func copySkillDirectory(src, realSrc, dest string, agentType AgentType, verbose 
 		name := entry.Name()
 		typ := entry.Type()
 		isDir := typ.IsDir()
-		if isExcludedEntry(name, isDir) {
-			continue
-		}
 		srcPath := filepath.Join(src, name)
 		destPath := filepath.Join(dest, name)
 		childReal := ""
@@ -611,12 +657,22 @@ func copySkillDirectory(src, realSrc, dest string, agentType AgentType, verbose 
 				continue
 			}
 			isDir = info.IsDir()
-			if isDir && isExcludedEntry(name, true) {
+			if !isDir && !info.Mode().IsRegular() {
+				continue
+			}
+			if isExcludedEntry(name, isDir) {
 				continue
 			}
 			childReal = realTarget
-		} else if isDir {
-			childReal = filepath.Join(realSrc, name)
+		} else {
+			if isExcludedEntry(name, isDir) {
+				continue
+			}
+			if isDir {
+				childReal = filepath.Join(realSrc, name)
+			} else if !typ.IsRegular() {
+				continue
+			}
 		}
 
 		if isDir {
@@ -630,6 +686,11 @@ func copySkillDirectory(src, realSrc, dest string, agentType AgentType, verbose 
 			raw, err := os.ReadFile(srcPath)
 			if err != nil {
 				return err
+			}
+			if !destFresh {
+				if li, err := os.Lstat(destPath); err == nil && li.Mode()&os.ModeSymlink != 0 {
+					_ = os.Remove(destPath)
+				}
 			}
 			if err := os.WriteFile(destPath, []byte(stripIgnoredEveFrontmatter(string(raw))), 0o644); err != nil {
 				return err
@@ -828,6 +889,11 @@ func installSkillForAgentWithBatch(skill Skill, agentType AgentType, opts Instal
 	if isPathSafeClean(absSkill, absAgent) || isPathSafeClean(absAgent, absSkill) {
 		return InstallResult{Success: true, Path: agentDir, Mode: mode, Skipped: true}
 	}
+	rSkill := resolvePathThroughSymlinksCached(absSkill, batch)
+	rAgent := resolveParentThroughSymlinksCached(absAgent, batch)
+	if isPathSafeClean(rSkill, rAgent) || isPathSafeClean(rAgent, rSkill) {
+		return InstallResult{Success: true, Path: agentDir, Mode: mode, Skipped: true}
+	}
 
 	if mode == InstallModeCopy {
 		// Same rule as symlink mode below: don't create a project directory for an
@@ -853,8 +919,9 @@ func installSkillForAgentWithBatch(skill Skill, agentType AgentType, opts Instal
 		return InstallResult{Success: true, Path: agentDir, Mode: InstallModeCopy}
 	}
 
-	sourceIsCanonical := absSkill == absCanonical
-	if !sourceIsCanonical && (isPathSafeClean(absSkill, absCanonical) || isPathSafeClean(absCanonical, absSkill)) {
+	rCanonical := resolveParentThroughSymlinksCached(absCanonical, batch)
+	sourceIsCanonical := absSkill == absCanonical || rSkill == rCanonical
+	if !sourceIsCanonical && (isPathSafeClean(absSkill, absCanonical) || isPathSafeClean(absCanonical, absSkill) || isPathSafeClean(rSkill, rCanonical) || isPathSafeClean(rCanonical, rSkill)) {
 		return InstallResult{Success: true, Path: canonicalDir, CanonicalPath: canonicalDir, Mode: mode, Skipped: true}
 	}
 	skipProject := shouldSkipProjectAgentDir(agentType, opts.Global, cwd, opts.CreateMissingAgentRoot, batch)

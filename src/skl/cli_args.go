@@ -1,8 +1,8 @@
 package skl
 
 import (
-	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // CLIOptionType is the value arity of a CLI option in ParseCLIArgs.
@@ -38,8 +38,6 @@ type ParsedCLIArgs struct {
 	SawTerminator      bool
 }
 
-var shortGroupRe = regexp.MustCompile(`^-[A-Za-z]{2,}$`)
-
 // ParseCLIArgs parses command-line tokens against spec, mirroring upstream
 // src/cli-args.ts (supporting --flag=value, -f=value, -fvalue, grouped short
 // boolean flags like -gy, multi-token list flags, and the -- terminator).
@@ -60,7 +58,7 @@ func ParseCLIArgs(args []string, spec map[string]CLIOptionSpec) ParsedCLIArgs {
 		}
 	}
 
-	expanded := expandShortGroups(args, shortBooleans)
+	expanded := expandShortGroups(args, shortBooleans, shortToName)
 
 	for i := 0; i < len(expanded); i++ {
 		tok := expanded[i]
@@ -106,6 +104,9 @@ func ParseCLIArgs(args []string, spec map[string]CLIOptionSpec) ParsedCLIArgs {
 			i++
 			val := expanded[i]
 			if val == "" || strings.HasPrefix(val, "-") {
+				if strings.HasPrefix(val, "-") {
+					i--
+				}
 				res.Errors = append(res.Errors, ErrOptionRequiresValue(rawName, cliValueLabel(def)))
 				continue
 			}
@@ -127,8 +128,9 @@ func ParseCLIArgs(args []string, spec map[string]CLIOptionSpec) ParsedCLIArgs {
 
 		if strings.HasPrefix(tok, "-") && len(tok) > 1 {
 			res.TrailingListOption = ""
-			short := tok[1:2]
-			rest := tok[2:]
+			_, rSize := utf8.DecodeRuneInString(tok[1:])
+			short := tok[1 : 1+rSize]
+			rest := tok[1+rSize:]
 			rawName := "-" + short
 			name, ok := shortToName[short]
 			if !ok {
@@ -143,17 +145,6 @@ func ParseCLIArgs(args []string, spec map[string]CLIOptionSpec) ParsedCLIArgs {
 				}
 				res.Bools[name] = true
 				res.FlagOrder = append(res.FlagOrder, name)
-				if rest != "" {
-					for j := 0; j < len(rest); j++ {
-						s := rest[j : j+1]
-						if n, exists := shortToName[s]; exists && spec[n].Type == CLIOptionBoolean {
-							res.Bools[n] = true
-							res.FlagOrder = append(res.FlagOrder, n)
-						} else {
-							res.Unknown = append(res.Unknown, "-"+s)
-						}
-					}
-				}
 				continue
 			}
 			if rest != "" {
@@ -173,6 +164,9 @@ func ParseCLIArgs(args []string, spec map[string]CLIOptionSpec) ParsedCLIArgs {
 			i++
 			val := expanded[i]
 			if val == "" || strings.HasPrefix(val, "-") {
+				if strings.HasPrefix(val, "-") {
+					i--
+				}
 				res.Errors = append(res.Errors, ErrOptionRequiresValue(rawName, cliValueLabel(def)))
 				continue
 			}
@@ -199,7 +193,7 @@ func ParseCLIArgs(args []string, spec map[string]CLIOptionSpec) ParsedCLIArgs {
 	return res
 }
 
-func expandShortGroups(args []string, shortBooleans map[byte]bool) []string {
+func expandShortGroups(args []string, shortBooleans map[byte]bool, shortToName map[string]string) []string {
 	out := make([]string, 0, len(args))
 	pastTerminator := false
 	for _, arg := range args {
@@ -212,9 +206,27 @@ func expandShortGroups(args []string, shortBooleans map[byte]bool) []string {
 			out = append(out, arg)
 			continue
 		}
-		if shortGroupRe.MatchString(arg) && shortBooleans[arg[1]] {
-			for i := 1; i < len(arg); i++ {
-				out = append(out, "-"+arg[i:i+1])
+		if len(arg) > 2 && arg[0] == '-' && arg[1] != '-' && shortBooleans[arg[1]] {
+			for j := 1; j < len(arg); {
+				_, size := utf8.DecodeRuneInString(arg[j:])
+				s := arg[j : j+size]
+				next := j + size
+				if size == 1 && shortBooleans[s[0]] {
+					if next < len(arg) && arg[next] == '=' {
+						out = append(out, "-"+arg[j:])
+						break
+					}
+					out = append(out, "-"+s)
+					j = next
+					continue
+				}
+				if _, isKnown := shortToName[s]; isKnown {
+					// Preserve attached value suffix for value-taking short options (e.g. -gacursor, -ga1).
+					out = append(out, "-"+arg[j:])
+					break
+				}
+				out = append(out, "-"+s)
+				j = next
 			}
 			continue
 		}

@@ -191,9 +191,35 @@ func SetFrontmatterName(raw, name string) string {
 			b.WriteString(line)
 		}
 	} else {
+		isContinuation := func(line string) bool {
+			return len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
+		}
+		isBlank := func(line string) bool {
+			for i := 0; i < len(line); i++ {
+				if line[i] != ' ' && line[i] != '\t' && line[i] != '\r' {
+					return false
+				}
+			}
+			return true
+		}
 		end := pos + 1
-		for end < len(lines) && len(lines[end]) > 0 && (lines[end][0] == ' ' || lines[end][0] == '\t') {
-			end++
+		for end < len(lines) {
+			if isBlank(lines[end]) {
+				next := end + 1
+				for next < len(lines) && isBlank(lines[next]) {
+					next++
+				}
+				if next < len(lines) && isContinuation(lines[next]) {
+					end = next + 1
+					continue
+				}
+				break
+			}
+			if isContinuation(lines[end]) {
+				end++
+				continue
+			}
+			break
 		}
 		first := true
 		writeLine := func(s string) {
@@ -476,8 +502,15 @@ func ParseFrontmatter(raw string) (map[string]interface{}, string, error) {
 	}
 
 	data := make(map[string]interface{})
-	if err := yaml.Unmarshal([]byte(normalizedFM), &data); err != nil {
+	var doc yaml.Node
+	if err := yaml.Unmarshal([]byte(normalizedFM), &doc); err != nil {
 		return make(map[string]interface{}), remainingContent, err
+	}
+	if doc.Kind != 0 {
+		normalizeYAML12CoreScalars(&doc)
+		if err := doc.Decode(&data); err != nil {
+			return make(map[string]interface{}), remainingContent, err
+		}
 	}
 
 	if data == nil {
@@ -485,6 +518,28 @@ func ParseFrontmatter(raw string) (map[string]interface{}, string, error) {
 	}
 
 	return data, remainingContent, nil
+}
+
+// normalizeYAML12CoreScalars keeps implicit plain scalars that YAML 1.1 / yaml.v3 tags
+// as timestamps or extended numbers (e.g. 2024-01-01, 1_000, 0b101, 0o-7, 1.0_0) as
+// strings, matching YAML 1.2 Core Schema and formatYAML12NameLine.
+func normalizeYAML12CoreScalars(n *yaml.Node) {
+	if n == nil {
+		return
+	}
+	if n.Kind == yaml.ScalarNode && n.Style == 0 {
+		switch n.ShortTag() {
+		case "!!timestamp":
+			n.Tag = "!!str"
+		case "!!int", "!!float", "!!bool", "!!null":
+			if n.Value != "" && !isYAML12CoreTag(n.Value) {
+				n.Tag = "!!str"
+			}
+		}
+	}
+	for _, c := range n.Content {
+		normalizeYAML12CoreScalars(c)
+	}
 }
 
 // ValidateSkillMetadata validates and normalizes `name` and `description` from parsed frontmatter (#2473).
@@ -713,6 +768,12 @@ func checkSkillMdConfined(skillMdPath string) error {
 	realFile, err := filepath.EvalSymlinks(skillMdPath)
 	if err != nil {
 		return nil // broken link: the read reports it
+	}
+	if absDir, err := filepath.Abs(realDir); err == nil {
+		realDir = absDir
+	}
+	if absFile, err := filepath.Abs(realFile); err == nil {
+		realFile = absFile
 	}
 	rel, err := filepath.Rel(realDir, realFile)
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
