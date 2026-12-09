@@ -116,7 +116,12 @@ func ResolveSkillsToRemove(requested, folderNames, lockKeys []string, sourceByKe
 // canonical dir and every agent dir for the scope. Dot-directories are skipped.
 func ScanInstalledSkillNames(isGlobal bool, cwd string, onWarn func(string)) []string {
 	set := map[string]bool{}
+	scanned := map[string]bool{}
 	scan := func(dir string) {
+		if scanned[dir] {
+			return
+		}
+		scanned[dir] = true
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			if !os.IsNotExist(err) && onWarn != nil {
@@ -303,131 +308,317 @@ func RemoveInstalledSkills(skills []string, opts RemoveInstalledOptions) []Remov
 		return results
 	}
 	var projectLock *LocalSkillLockFile
+	var projectLockBySanitized map[string]string
 	if !isGlobal {
 		if ll, err := ReadLocalLock(cwd); err == nil {
 			projectLock = &ll
+			projectLockBySanitized = indexLockKeysBySanitized(ll.Skills)
 		}
 	}
-	results := make([]RemoveSkillResult, 0, len(skills))
-	for _, skillName := range skills {
-		canonicalPath := GetCanonicalPath(skillName, isGlobal, cwd)
+
+	canonicalBase := GetCanonicalSkillsDir(isGlobal, cwd)
+	realCanonicalBase, realCanonErr := filepath.EvalSymlinks(canonicalBase)
+	if realCanonErr == nil {
+		realCanonicalBase = filepath.Clean(realCanonicalBase)
+	}
+
+	var eveSubDirs []string
+	if !isGlobal && containsAgent(targets, "eve") {
+		for _, sub := range GetEveSubagents(cwd) {
+			eveSubDirs = append(eveSubDirs, GetEveSubagentSkillsDir(sub, cwd))
+		}
+	}
+
+	// Precompute candidate non-canonical directories once and skip directories that do
+	// not exist on disk at all.
+	type agentDirCheck struct {
+		dir         string
+		displayName string
+		sameAsCanon bool
+	}
+	dirExists := make(map[string]bool, len(targets))
+	dirSameCanon := make(map[string]bool, len(targets))
+	checkDir := func(d string) (exists bool, same bool) {
+		if ex, ok := dirExists[d]; ok {
+			return ex, dirSameCanon[d]
+		}
+		_, err := os.Stat(d)
+		ex := err == nil
+		dirExists[d] = ex
+		if ex && realCanonErr == nil {
+			if rd, rerr := filepath.EvalSymlinks(d); rerr == nil && filepath.Clean(rd) == realCanonicalBase {
+				same = true
+			}
+		}
+		dirSameCanon[d] = same
+		return ex, same
+	}
+	var targetChecks []agentDirCheck
+	targetSet := make(map[AgentType]bool, len(targets))
+	for _, a := range targets {
+		targetSet[a] = true
+		cfg, ok := Agents[a]
+		if !ok {
+			continue
+		}
+		dirs := make([]string, 0, 2+len(eveSubDirs))
+		dirs = append(dirs, agentBaseDirWithCanonical(a, isGlobal, cwd, "", canonicalBase))
+		if isGlobal && cfg.GlobalSkillsDir != "" {
+			dirs = append(dirs, ResolvePath(cfg.GlobalSkillsDir, cwd))
+		} else if !isGlobal {
+			dirs = append(dirs, filepath.Join(cwd, cfg.SkillsDir))
+			if a == "eve" {
+				dirs = append(dirs, eveSubDirs...)
+			}
+		}
+		seenForAgent := make(map[string]bool, len(dirs))
+		for _, d := range dirs {
+			if d == canonicalBase || seenForAgent[d] {
+				continue
+			}
+			seenForAgent[d] = true
+			if ex, same := checkDir(d); ex {
+				targetChecks = append(targetChecks, agentDirCheck{dir: d, displayName: cfg.DisplayName, sameAsCanon: same})
+			}
+		}
+	}
+
+	// DetectInstalledAgents is invariant across deleting child skill folders under <agent>/skills.
+	var remainingDetectedBases []string
+	seenRemBase := make(map[string]bool)
+	for _, a := range DetectInstalledAgents(cwd) {
+		if a == AgentUniversal || !supportsScope(a) || targetSet[a] {
+			continue
+		}
+		b := agentBaseDirWithCanonical(a, isGlobal, cwd, "", canonicalBase)
+		if seenRemBase[b] {
+			continue
+		}
+		seenRemBase[b] = true
+		if ex, _ := checkDir(b); ex {
+			remainingDetectedBases = append(remainingDetectedBases, b)
+		}
+	}
+
+	type skillRemovalOutcome struct {
+		res        RemoveSkillResult
+		stillUsed  bool
+		removeFail bool
+		warnings   []string
+		stdWarns   []string
+	}
+	outcomes := make([]skillRemovalOutcome, len(skills))
+	removeOne := func(idx int) {
+		skillName := skills[idx]
 		sanitized := SanitizeName(skillName)
+		canonicalPath := filepath.Join(canonicalBase, sanitized)
 		var lockEntry *LocalSkillLockEntry
 		if projectLock != nil {
 			if e, ok := projectLock.Skills[skillName]; ok {
 				cp := e
 				lockEntry = &cp
-			} else if k := lockKeyFor(skillName, keysOf(projectLock.Skills)); k != "" {
+			} else if k, ok := projectLockBySanitized[sanitized]; ok {
 				cp := projectLock.Skills[k]
 				lockEntry = &cp
 			}
 		}
-		for _, a := range targets {
-			cfg, ok := Agents[a]
-			if !ok {
+		var out skillRemovalOutcome
+		for _, tc := range targetChecks {
+			p := filepath.Join(tc.dir, sanitized)
+			st, err := os.Lstat(p)
+			if err != nil {
 				continue
 			}
-			dirs := []string{GetAgentBaseDir(a, isGlobal, cwd, "")}
-			if isGlobal && cfg.GlobalSkillsDir != "" {
-				dirs = append(dirs, ResolvePath(cfg.GlobalSkillsDir, cwd))
-			} else if !isGlobal {
-				dirs = append(dirs, filepath.Join(cwd, cfg.SkillsDir))
-				if a == "eve" {
-					for _, sub := range GetEveSubagents(cwd) {
-						dirs = append(dirs, GetEveSubagentSkillsDir(sub, cwd))
-					}
-				}
+			// An agent's skills directory may itself be a symlink to the canonical
+			// directory (e.g. ~/.gemini/config/skills -> ~/.agents/skills). In that
+			// case the entry is a real directory, not a symlink, and removing it
+			// recursively would delete the canonical skill through the parent link (#2804).
+			if st.Mode()&os.ModeSymlink == 0 && (tc.sameAsCanon || isSameDir(p, canonicalPath)) {
+				continue
 			}
-			seenDir := map[string]bool{}
-			for _, d := range dirs {
-				p := filepath.Join(d, sanitized)
-				if p == canonicalPath || seenDir[p] {
-					continue
+			if !isGlobal && st.Mode()&os.ModeSymlink == 0 && isUnmanagedProjectDir(p, cwd, lockEntry) {
+				msg := FormatError(ErrRemoveUnmanagedDirKept(p))
+				if opts.OnWarn != nil {
+					out.warnings = append(out.warnings, msg)
+				} else {
+					out.stdWarns = append(out.stdWarns, msg)
 				}
-				seenDir[p] = true
-				st, err := os.Lstat(p)
-				if err != nil {
-					continue
-				}
-				// An agent's skills directory may itself be a symlink to the canonical
-				// directory (e.g. ~/.gemini/config/skills -> ~/.agents/skills). In that
-				// case the entry is a real directory, not a symlink, and removing it
-				// recursively would delete the canonical skill through the parent link (#2804).
-				if st.Mode()&os.ModeSymlink == 0 && isSameDir(p, canonicalPath) {
-					continue
-				}
-				if !isGlobal && st.Mode()&os.ModeSymlink == 0 && isUnmanagedProjectDir(p, cwd, lockEntry) {
-					msg := FormatError(ErrRemoveUnmanagedDirKept(p))
-					if opts.OnWarn != nil {
-						opts.OnWarn(msg)
-					} else {
-						fmt.Fprintf(os.Stderr, "%sWarning: %s%s\n", ansiYellow, msg, ansiReset)
-					}
-					continue
-				}
-				if err := lcRemoveSkillDir(d, sanitized); err != nil && opts.OnWarn != nil {
-					opts.OnWarn(fmt.Sprintf("Could not remove skill from %s: %v", cfg.DisplayName, err))
-				}
+				continue
+			}
+			if err := lcRemoveSkillDir(tc.dir, sanitized); err != nil && opts.OnWarn != nil {
+				out.warnings = append(out.warnings, fmt.Sprintf("Could not remove skill from %s: %v", tc.displayName, err))
 			}
 		}
 
-		stillUsed := false
-		for _, a := range DetectInstalledAgents(cwd) {
-			if a == AgentUniversal || !supportsScope(a) || containsAgent(targets, a) {
-				continue
-			}
-			if _, err := os.Lstat(GetInstallPath(skillName, a, isGlobal, cwd)); err == nil {
-				stillUsed = true
+		for _, b := range remainingDetectedBases {
+			if _, err := os.Lstat(filepath.Join(b, sanitized)); err == nil {
+				out.stillUsed = true
 				break
 			}
 		}
 
 		res := RemoveSkillResult{Skill: skillName, Success: true, Source: "local", SourceType: "local"}
-		if !stillUsed {
-			if err := lcRemoveSkillDir(GetCanonicalSkillsDir(isGlobal, cwd), sanitized); err != nil {
+		if !out.stillUsed {
+			if err := lcRemoveSkillDir(canonicalBase, sanitized); err != nil {
 				res.Success = false
 				res.Error = err.Error()
-				results = append(results, res)
-				continue
+				out.removeFail = true
 			}
 		}
-		updateLock := !opts.SkipLockfile && !stillUsed
-		if isGlobal {
-			gl, err := ReadSkillLock()
-			if err != nil {
-				res.Success, res.Error = false, FormatError(err)
-				results = append(results, res)
+		out.res = res
+		outcomes[idx] = out
+	}
+
+	canParallel := len(skills) > 1
+	if canParallel {
+		seen := make(map[string]bool, len(skills))
+		for _, s := range skills {
+			sn := SanitizeName(s)
+			if seen[sn] {
+				canParallel = false
+				break
+			}
+			seen[sn] = true
+		}
+	}
+	if canParallel {
+		fpMapConcurrent(len(skills), localIOConcurrency(len(skills)), removeOne)
+	} else {
+		for i := range skills {
+			removeOne(i)
+		}
+	}
+
+	// Emit collected warnings in deterministic input order.
+	for i := range outcomes {
+		for _, msg := range outcomes[i].warnings {
+			opts.OnWarn(msg)
+		}
+		for _, msg := range outcomes[i].stdWarns {
+			fmt.Fprintf(os.Stderr, "%sWarning: %s%s\n", ansiYellow, msg, ansiReset)
+		}
+	}
+
+	// Batch lockfile read + update once across all removed skills.
+	results := make([]RemoveSkillResult, len(skills))
+	needLock := false
+	for i := range outcomes {
+		if !outcomes[i].removeFail {
+			needLock = true
+			break
+		}
+	}
+	if !needLock {
+		for i := range outcomes {
+			results[i] = outcomes[i].res
+		}
+		return results
+	}
+
+	var keysToRemove []string
+	var removeIdxs []int
+	if isGlobal {
+		gl, err := ReadSkillLock()
+		if err != nil {
+			msg := FormatError(err)
+			for i := range outcomes {
+				res := outcomes[i].res
+				if !outcomes[i].removeFail {
+					res.Success, res.Error = false, msg
+				}
+				results[i] = res
+			}
+			return results
+		}
+		bySan := indexLockKeysBySanitized(gl.Skills)
+		for i := range outcomes {
+			res := outcomes[i].res
+			if outcomes[i].removeFail {
+				results[i] = res
 				continue
 			}
-			key := lockKeyFor(skillName, keysOf(gl.Skills))
+			skillName := skills[i]
+			key := ""
+			if _, ok := gl.Skills[skillName]; ok {
+				key = skillName
+			} else if k, ok := bySan[SanitizeName(skillName)]; ok {
+				key = k
+			}
 			if e, ok := gl.Skills[key]; ok {
 				res.Source, res.SourceType, res.SkillName = nonEmpty(e.Source, "local"), nonEmpty(e.SourceType, "local"), e.SkillName
 			}
-			if updateLock && key != "" {
-				if _, err := RemoveSkillFromLock(key); err != nil {
-					res.Success, res.Error = false, err.Error()
-				}
+			if !opts.SkipLockfile && !outcomes[i].stillUsed && key != "" {
+				keysToRemove = append(keysToRemove, key)
+				removeIdxs = append(removeIdxs, i)
 			}
-		} else {
-			ll, err := ReadLocalLock(cwd)
-			if err != nil {
-				res.Success, res.Error = false, FormatError(err)
-				results = append(results, res)
-				continue
-			}
-			key := lockKeyFor(skillName, keysOf(ll.Skills))
-			if e, ok := ll.Skills[key]; ok {
-				res.Source, res.SourceType, res.SkillName = nonEmpty(e.Source, "local"), nonEmpty(e.SourceType, "local"), e.SkillName
-			}
-			if updateLock && key != "" {
-				if _, err := RemoveSkillFromLocalLock(key, cwd); err != nil {
-					res.Success, res.Error = false, err.Error()
+			results[i] = res
+		}
+		if len(keysToRemove) > 0 {
+			if _, err := removeSkillsFromLock(keysToRemove); err != nil {
+				for _, idx := range removeIdxs {
+					results[idx].Success, results[idx].Error = false, err.Error()
 				}
 			}
 		}
-		results = append(results, res)
+		return results
+	}
+
+	ll, err := ReadLocalLock(cwd)
+	if err != nil {
+		msg := FormatError(err)
+		for i := range outcomes {
+			res := outcomes[i].res
+			if !outcomes[i].removeFail {
+				res.Success, res.Error = false, msg
+			}
+			results[i] = res
+		}
+		return results
+	}
+	bySan := indexLockKeysBySanitized(ll.Skills)
+	for i := range outcomes {
+		res := outcomes[i].res
+		if outcomes[i].removeFail {
+			results[i] = res
+			continue
+		}
+		skillName := skills[i]
+		key := ""
+		if _, ok := ll.Skills[skillName]; ok {
+			key = skillName
+		} else if k, ok := bySan[SanitizeName(skillName)]; ok {
+			key = k
+		}
+		if e, ok := ll.Skills[key]; ok {
+			res.Source, res.SourceType, res.SkillName = nonEmpty(e.Source, "local"), nonEmpty(e.SourceType, "local"), e.SkillName
+		}
+		if !opts.SkipLockfile && !outcomes[i].stillUsed && key != "" {
+			keysToRemove = append(keysToRemove, key)
+			removeIdxs = append(removeIdxs, i)
+		}
+		results[i] = res
+	}
+	if len(keysToRemove) > 0 {
+		if _, err := removeSkillsFromLocalLock(keysToRemove, cwd); err != nil {
+			for _, idx := range removeIdxs {
+				results[idx].Success, results[idx].Error = false, err.Error()
+			}
+		}
 	}
 	return results
+}
+
+// indexLockKeysBySanitized maps SanitizeName(k) -> first sorted lock key k, matching lockKeyFor.
+func indexLockKeysBySanitized[V any](m map[string]V) map[string]string {
+	keys := keysOf(m)
+	out := make(map[string]string, len(keys))
+	for _, k := range keys {
+		sk := SanitizeName(k)
+		if _, exists := out[sk]; !exists {
+			out[sk] = k
+		}
+	}
+	return out
 }
 
 func keysOf[V any](m map[string]V) []string {

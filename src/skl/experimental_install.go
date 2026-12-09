@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -60,17 +61,22 @@ func ResolveRestoreAgents(requested []AgentType, cwd string) ([]AgentType, error
 // Agent dirs that already hold the skill are left alone (#2681).
 func LinkInstalledSkills(names []string, lock LocalSkillLockFile, agents []AgentType, forceCopy bool, cwd string, stderr io.Writer) bool {
 	ok := true
+	cwd = installCwd(cwd)
+	canonicalBase := GetCanonicalSkillsDir(false, cwd)
 	for _, name := range names {
-		canonical := GetCanonicalPath(name, false, cwd)
+		sanitized := SanitizeName(name)
+		canonical := filepath.Join(canonicalBase, sanitized)
 		mode := InstallModeSymlink
 		if forceCopy || lock.Skills[name].InstallMode == string(InstallModeCopy) {
 			mode = InstallModeCopy
 		}
+		batch := newInstallSkillBatch(false, cwd, canonicalBase, nil)
 		for _, a := range agents {
-			if _, err := os.Lstat(GetInstallPath(name, a, false, cwd)); err == nil {
+			agentDir := filepath.Join(agentBaseDirWithCanonical(a, false, cwd, "", canonicalBase), sanitized)
+			if _, err := os.Lstat(agentDir); err == nil {
 				continue
 			}
-			res := InstallSkillForAgent(Skill{Name: name, Path: canonical}, a, InstallOptions{Cwd: cwd, Mode: mode, CreateMissingAgentRoot: true})
+			res := installSkillForAgentWithBatch(Skill{Name: name, Path: canonical}, a, InstallOptions{Cwd: cwd, Mode: mode, CreateMissingAgentRoot: true}, batch)
 			if !res.Success && !res.Skipped {
 				fmt.Fprintf(stderr, "Failed to link %s to %s: %s\n", name, Agents[a].DisplayName, res.Error)
 				ok = false

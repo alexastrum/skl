@@ -47,33 +47,20 @@ var sourceAliases = map[string]string{
 }
 
 var (
-	spWindowsDriveRe   = regexp.MustCompile(`^[a-zA-Z]:[/\\]`)
 	spSSHGitRe         = regexp.MustCompile(`(?i)^ssh://.+\.git(?:$|[/?])`)
 	spHTTPGitRe        = regexp.MustCompile(`(?i)^https?://.+\.git(?:$|[/?])`)
 	spGitHubRepoPathRe = regexp.MustCompile(`^/[^/]+/[^/]+(?:\.git)?(?:/tree/[^/]+(?:/.*)?)?/?$`)
 	spGitLabRepoPathRe = regexp.MustCompile(`^/.+?/[^/]+(?:\.git)?(?:/-/tree/[^/]+(?:/.*)?)?/?$`)
-	spShorthandLikeRe  = regexp.MustCompile(`^([^/]+)/([^/]+)(?:/(.+)|@(.+))?$`)
-	spVersionPinRe     = regexp.MustCompile(`^v?\d+(?:\.\d+)+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$`)
-	spCommitSHARe      = regexp.MustCompile(`^[0-9a-fA-F]{40}$`)
 	spGitHubArtifactRe = regexp.MustCompile(`^/[^/]+/[^/]+/(?:archive/|raw/|releases/(?:download/|latest/download/))`)
 	spGitLabArtifactRe = regexp.MustCompile(`/-/(?:archive|raw)/`)
 	spSSHTreeRe        = regexp.MustCompile(`^git@([^:]+):([^/]+)/([^/]+?)(?:\.git)?/tree/([^/]+)(?:/(.+))?$`)
-	spPathOnHostRe     = regexp.MustCompile(`(?i)^(?:https?://)?([^/?#]*)([^?#]*)`)
-	spHostUserRe       = regexp.MustCompile(`^[^@]*@`)
-	spHostPortRe       = regexp.MustCompile(`:\d*$`)
-	spGHTreePathOnHost = regexp.MustCompile(`^/([^/]+)/([^/]+)/tree/([^/]+)(?:/(.+?))?/?$`)
-	spGHRepoOnHost     = regexp.MustCompile(`^/([^/]+)/([^/]+)`)
 	spGLTreePathRe     = regexp.MustCompile(`^(https?)://([^/]+)/(.+?)/-/tree/([^/]+)/(.+)`)
 	spGLTreeRe         = regexp.MustCompile(`^(https?)://([^/]+)/(.+?)/-/tree/([^/]+)$`)
-	spGLRepoOnHost     = regexp.MustCompile(`^/(.+?)(?:\.git)?/?$`)
 	spMirroredPrefixRe = regexp.MustCompile(`(?i)^(/(?:.*?/)?(?:https?://?)?(?:www\.)?(github|gitlab)\.com)(/.*)$`)
 	spMirroredGHTailRe = regexp.MustCompile(`^(/[^/]+/[^/]+?)(?:\.git)?(?:/tree/([^/]+)(?:/(.+?))?)?/?$`)
 	spMirroredGLTailRe = regexp.MustCompile(`^(/[^/]+(?:/[^/]+)*?/[^/]+?)(?:\.git)?(?:/-/tree/([^/]+)(?:/(.+?))?)?/?$`)
 	spGHFullNameRe     = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`)
-	spAtSkillRe        = regexp.MustCompile(`^([^/]+)/([^/@]+)@(.+)$`)
-	spShorthandRe      = regexp.MustCompile(`^([^/]+)/([^/]+)(?:/(.+?))?/?$`)
 	spAzureVersionRe   = regexp.MustCompile(`(?i)^(?:GB|GT)(.+)$`)
-	spGitSuffixRe      = regexp.MustCompile(`\.git$`)
 )
 
 // GetGitHubHost returns the GitHub host for shorthand sources: GH_HOST when it
@@ -98,36 +85,122 @@ func IsGitHubHost(host string) bool {
 }
 
 // IsCommitSHA reports whether ref is a full 40-character commit SHA.
-func IsCommitSHA(ref string) bool { return spCommitSHARe.MatchString(ref) }
+func IsCommitSHA(ref string) bool {
+	if len(ref) != 40 {
+		return false
+	}
+	for i := 0; i < 40; i++ {
+		c := ref[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func isVersionPinSemver(s string) bool {
+	n := len(s)
+	if n < 3 {
+		return false
+	}
+	i := 0
+	if s[0] == 'v' {
+		i = 1
+	}
+	start := i
+	for i < n && s[i] >= '0' && s[i] <= '9' {
+		i++
+	}
+	if i == start {
+		return false
+	}
+	dots := 0
+	for i < n && s[i] == '.' {
+		i++
+		dStart := i
+		for i < n && s[i] >= '0' && s[i] <= '9' {
+			i++
+		}
+		if i == dStart {
+			return false
+		}
+		dots++
+	}
+	if dots == 0 {
+		return false
+	}
+	isIdent := func(c byte) bool {
+		return (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '.' || c == '-'
+	}
+	if i < n && s[i] == '-' {
+		i++
+		pStart := i
+		for i < n && isIdent(s[i]) {
+			i++
+		}
+		if i == pStart {
+			return false
+		}
+	}
+	if i < n && s[i] == '+' {
+		i++
+		bStart := i
+		for i < n && isIdent(s[i]) {
+			i++
+		}
+		if i == bStart {
+			return false
+		}
+	}
+	return i == n
+}
 
 // IsVersionPin reports whether value after owner/repo@ is a checkout pin
 // (v1.2.3, 1.2, 2026.10.1, prerelease/build metadata, or a full SHA) rather
 // than a skill name. A single number such as v2 stays a skill name (#2527).
 func IsVersionPin(value string) bool {
-	return spVersionPinRe.MatchString(value) || IsCommitSHA(value)
+	return isVersionPinSemver(value) || IsCommitSHA(value)
 }
 
 // SanitizeSubpath rejects subpaths containing ".." segments.
 func SanitizeSubpath(subpath string) (string, error) {
-	normalized := strings.ReplaceAll(subpath, `\`, "/")
-	for _, seg := range strings.Split(normalized, "/") {
-		if seg == ".." {
+	if !strings.Contains(subpath, "..") {
+		return subpath, nil
+	}
+	for i := 0; i <= len(subpath); {
+		j := i
+		for j < len(subpath) && subpath[j] != '/' && subpath[j] != '\\' {
+			j++
+		}
+		if subpath[i:j] == ".." {
 			return "", ErrUnsafeSubpath(subpath)
 		}
+		i = j + 1
 	}
 	return subpath, nil
 }
 
+func isWindowsDrivePrefix(input string) bool {
+	return len(input) >= 3 &&
+		((input[0] >= 'a' && input[0] <= 'z') || (input[0] >= 'A' && input[0] <= 'Z')) &&
+		input[1] == ':' && (input[2] == '/' || input[2] == '\\')
+}
+
 func isLocalSourcePath(input string) bool {
-	return filepath.IsAbs(input) ||
-		strings.HasPrefix(input, "/") ||
-		strings.HasPrefix(input, "./") ||
-		strings.HasPrefix(input, "../") ||
-		strings.HasPrefix(input, `.\`) ||
-		strings.HasPrefix(input, `..\`) ||
-		input == "." || input == ".." ||
-		input == "~" || strings.HasPrefix(input, "~/") || strings.HasPrefix(input, `~\`) ||
-		spWindowsDriveRe.MatchString(input)
+	if len(input) == 0 {
+		return false
+	}
+	switch input[0] {
+	case '/':
+		return true
+	case '.':
+		return input == "." || input == ".." ||
+			strings.HasPrefix(input, "./") || strings.HasPrefix(input, "../") ||
+			strings.HasPrefix(input, `.\`) || strings.HasPrefix(input, `..\`)
+	case '~':
+		return input == "~" || strings.HasPrefix(input, "~/") || strings.HasPrefix(input, `~\`)
+	}
+	return isWindowsDrivePrefix(input) || filepath.IsAbs(input)
 }
 
 func spIsHTTPURL(s string) bool {
@@ -158,15 +231,29 @@ func fpEncodeURIComponent(s string) string {
 }
 
 func isSkillsShBare(s string) bool {
-	l := strings.ToLower(s)
-	return strings.HasPrefix(l, "skills.sh/") || strings.HasPrefix(l, "www.skills.sh/")
+	return (len(s) >= 10 && strings.EqualFold(s[:10], "skills.sh/")) ||
+		(len(s) >= 14 && strings.EqualFold(s[:14], "www.skills.sh/"))
+}
+
+func matchShorthandLike(s string) bool {
+	slash1 := strings.IndexByte(s, '/')
+	if slash1 <= 0 || slash1 == len(s)-1 {
+		return false
+	}
+	rest := s[slash1+1:]
+	if slash2 := strings.IndexByte(rest, '/'); slash2 >= 0 {
+		return slash2 > 0 && slash2 < len(rest)-1
+	}
+	// Matches ^([^/]+)/([^/]+)(?:@(.+))?$ — notice without a second '/', [^/]+ matches
+	// any non-empty remainder (including one with '@').
+	return len(rest) > 0
 }
 
 func looksLikeGitSource(input string) bool {
 	if strings.HasPrefix(input, "github:") || strings.HasPrefix(input, "gitlab:") || strings.HasPrefix(input, "git@") {
 		return true
 	}
-	if spSSHGitRe.MatchString(input) {
+	if len(input) >= 6 && strings.EqualFold(input[:6], "ssh://") && spSSHGitRe.MatchString(input) {
 		return true
 	}
 	if spIsHTTPURL(input) {
@@ -186,15 +273,15 @@ func looksLikeGitSource(input string) bool {
 				return true
 			}
 		}
-	}
-	if spHTTPGitRe.MatchString(input) {
-		return true
+		if spHTTPGitRe.MatchString(input) {
+			return true
+		}
 	}
 	if isSkillsShBare(input) {
 		return false
 	}
-	return !strings.Contains(input, ":") && !strings.HasPrefix(input, ".") &&
-		!strings.HasPrefix(input, "/") && spShorthandLikeRe.MatchString(input)
+	return strings.IndexByte(input, ':') < 0 && !strings.HasPrefix(input, ".") &&
+		!strings.HasPrefix(input, "/") && matchShorthandLike(input)
 }
 
 func spNonEmptySegments(p string) []string {
@@ -254,17 +341,26 @@ func appendFragmentRef(input, ref, skillFilter string) string {
 }
 
 func isHostedArtifactURL(input string) bool {
-	u, err := url.Parse(input)
-	if err != nil || !spIsHTTPURL(input) {
+	if !spIsHTTPURL(input) {
 		return false
 	}
-	host := strings.ToLower(u.Hostname())
-	switch host {
-	case "raw.githubusercontent.com", "codeload.github.com", "objects.githubusercontent.com":
+	u, err := url.Parse(input)
+	if err != nil {
+		return false
+	}
+	return isHostedArtifactParsed(u)
+}
+
+func isHostedArtifactParsed(u *url.URL) bool {
+	host := u.Hostname()
+	switch {
+	case strings.EqualFold(host, "raw.githubusercontent.com"),
+		strings.EqualFold(host, "codeload.github.com"),
+		strings.EqualFold(host, "objects.githubusercontent.com"):
 		return true
-	case "github.com":
+	case strings.EqualFold(host, "github.com"):
 		return spGitHubArtifactRe.MatchString(u.EscapedPath())
-	case "gitlab.com":
+	case strings.EqualFold(host, "gitlab.com"):
 		return spGitLabArtifactRe.MatchString(u.EscapedPath())
 	}
 	return false
@@ -278,8 +374,12 @@ func isWellKnownURL(input string) bool {
 	if err != nil {
 		return false
 	}
-	switch strings.ToLower(u.Hostname()) {
-	case "github.com", "gitlab.com", "raw.githubusercontent.com":
+	return isWellKnownParsed(input, u)
+}
+
+func isWellKnownParsed(input string, u *url.URL) bool {
+	host := u.Hostname()
+	if strings.EqualFold(host, "github.com") || strings.EqualFold(host, "gitlab.com") || strings.EqualFold(host, "raw.githubusercontent.com") {
 		return false
 	}
 	return !strings.HasSuffix(input, ".git")
@@ -293,20 +393,64 @@ func azureVersionToRef(version string) string {
 }
 
 // pathOnHost returns the path portion of input when its authority host is
-// host (or www.<host>), and("", false) when host only appears later in the path (#2079, #2082).
+// host (or www.<host>), and ("", false) when host only appears later in the path (#2079, #2082).
 func pathOnHost(input, host string) (string, bool) {
-	m := spPathOnHostRe.FindStringSubmatch(input)
-	if m == nil {
+	s := input
+	if len(s) >= 8 && strings.EqualFold(s[:8], "https://") {
+		s = s[8:]
+	} else if len(s) >= 7 && strings.EqualFold(s[:7], "http://") {
+		s = s[7:]
+	}
+	authEnd := len(s)
+	for i := 0; i < len(s); i++ {
+		if s[i] == '/' || s[i] == '?' || s[i] == '#' {
+			authEnd = i
+			break
+		}
+	}
+	auth := s[:authEnd]
+	if at := strings.IndexByte(auth, '@'); at >= 0 {
+		auth = auth[at+1:]
+	}
+	// Strip trailing :\d* (matching spHostPortRe).
+	portEnd := len(auth)
+	for portEnd > 0 && auth[portEnd-1] >= '0' && auth[portEnd-1] <= '9' {
+		portEnd--
+	}
+	if portEnd > 0 && auth[portEnd-1] == ':' {
+		auth = auth[:portEnd-1]
+	}
+	matched := strings.EqualFold(auth, host) ||
+		(len(auth) == len(host)+4 && strings.EqualFold(auth[:4], "www.") && strings.EqualFold(auth[4:], host))
+	if !matched {
 		return "", false
 	}
-	hostname := strings.ToLower(spHostPortRe.ReplaceAllString(spHostUserRe.ReplaceAllString(m[1], ""), ""))
-	if hostname == host || hostname == "www."+host {
-		return m[2], true
+	pathPart := s[authEnd:]
+	for i := 0; i < len(pathPart); i++ {
+		if pathPart[i] == '?' || pathPart[i] == '#' {
+			pathPart = pathPart[:i]
+			break
+		}
 	}
-	return "", false
+	return pathPart, true
 }
 
 func matchMirroredRepoPath(pathname string) (base, ref, subpath string, ok bool) {
+	if !strings.Contains(pathname, "git") && !strings.Contains(pathname, "GIT") && !strings.Contains(pathname, "Git") {
+		// Quick reject when neither github.com nor gitlab.com can appear case-insensitively.
+		hasGit := false
+		for i := 0; i+10 <= len(pathname); i++ {
+			if (pathname[i] == 'g' || pathname[i] == 'G') &&
+				(pathname[i+1] == 'i' || pathname[i+1] == 'I') &&
+				(pathname[i+2] == 't' || pathname[i+2] == 'T') {
+				hasGit = true
+				break
+			}
+		}
+		if !hasGit {
+			return "", "", "", false
+		}
+	}
 	m := spMirroredPrefixRe.FindStringSubmatch(pathname)
 	if m == nil {
 		return "", "", "", false
@@ -331,10 +475,15 @@ func parseMirroredRepoSource(input, fragmentRef, fragmentSkillFilter string) (*P
 	if err != nil {
 		return nil, nil
 	}
-	base, rawRef, rawSubpath, ok := matchMirroredRepoPath(u.EscapedPath())
+	return parseMirroredRepoParsed(u, fragmentRef, fragmentSkillFilter)
+}
+
+func parseMirroredRepoParsed(orig *url.URL, fragmentRef, fragmentSkillFilter string) (*ParsedSource, error) {
+	base, rawRef, rawSubpath, ok := matchMirroredRepoPath(orig.EscapedPath())
 	if !ok {
 		return nil, nil
 	}
+	u := *orig
 	u.Path = base + ".git"
 	u.RawPath = ""
 	u.RawQuery = ""
@@ -368,12 +517,20 @@ func parseAzureReposSource(input, fragmentRef, fragmentSkillFilter string) (*Par
 	if err != nil {
 		return nil, nil
 	}
-	segs := spNonEmptySegments(u.EscapedPath())
+	return parseAzureReposParsed(u, fragmentRef, fragmentSkillFilter)
+}
+
+func parseAzureReposParsed(u *url.URL, fragmentRef, fragmentSkillFilter string) (*ParsedSource, error) {
+	ep := u.EscapedPath()
+	if !strings.Contains(ep, "_git") {
+		return nil, nil
+	}
+	segs := spNonEmptySegments(ep)
 	gi := spIndexOf(segs, "_git")
 	if gi < 0 || gi == len(segs)-1 {
 		return nil, nil
 	}
-	repo := spGitSuffixRe.ReplaceAllString(segs[gi+1], "")
+	repo := strings.TrimSuffix(segs[gi+1], ".git")
 	if repo == "" {
 		return nil, nil
 	}
@@ -402,6 +559,67 @@ func parseAzureReposSource(input, fragmentRef, fragmentSkillFilter string) (*Par
 	return out, nil
 }
 
+func matchGitHubTreePath(ghPath string) (owner, repo, ref, subpath string, ok bool) {
+	if len(ghPath) < 2 || ghPath[0] != '/' {
+		return "", "", "", "", false
+	}
+	rest := ghPath[1:]
+	i1 := strings.IndexByte(rest, '/')
+	if i1 <= 0 {
+		return "", "", "", "", false
+	}
+	owner = rest[:i1]
+	rest = rest[i1+1:]
+	i2 := strings.IndexByte(rest, '/')
+	if i2 <= 0 {
+		return "", "", "", "", false
+	}
+	repo = rest[:i2]
+	rest = rest[i2+1:]
+	if !strings.HasPrefix(rest, "tree/") {
+		return "", "", "", "", false
+	}
+	rest = rest[len("tree/"):]
+	if rest == "" {
+		return "", "", "", "", false
+	}
+	i3 := strings.IndexByte(rest, '/')
+	if i3 < 0 {
+		return owner, repo, rest, "", true
+	}
+	if i3 == 0 {
+		return "", "", "", "", false
+	}
+	ref = rest[:i3]
+	sub := rest[i3+1:]
+	if len(sub) > 1 && sub[len(sub)-1] == '/' {
+		sub = sub[:len(sub)-1]
+	}
+	return owner, repo, ref, sub, true
+}
+
+func matchGitHubRepoPath(ghPath string) (owner, repo string, ok bool) {
+	if len(ghPath) < 2 || ghPath[0] != '/' {
+		return "", "", false
+	}
+	rest := ghPath[1:]
+	i1 := strings.IndexByte(rest, '/')
+	if i1 <= 0 || i1 == len(rest)-1 {
+		return "", "", false
+	}
+	owner = rest[:i1]
+	rest = rest[i1+1:]
+	if i2 := strings.IndexByte(rest, '/'); i2 >= 0 {
+		if i2 == 0 {
+			return "", "", false
+		}
+		repo = rest[:i2]
+	} else {
+		repo = rest
+	}
+	return owner, repo, true
+}
+
 // ParseSource parses a user-supplied source string (upstream parseSource).
 // Supported: local paths, owner/repo[/subpath][@skill|@v1.2.3][#ref[@skill]],
 // github:/gitlab: prefixes, GitHub/GHE/GitLab/Azure URLs, GitHub SSH /tree/
@@ -421,13 +639,15 @@ func ParseSource(input string, opts ...ParseSourceOptions) (ParsedSource, error)
 		var resolved string
 		if input == "~" || strings.HasPrefix(input, "~/") || strings.HasPrefix(input, `~\`) {
 			resolved = ResolvePath(input, cwd)
-		} else if filepath.IsAbs(input) || spWindowsDriveRe.MatchString(input) {
+		} else if filepath.IsAbs(input) || isWindowsDrivePrefix(input) {
 			resolved = filepath.Clean(input)
 		} else {
 			resolved = filepath.Join(cwd, filepath.FromSlash(input))
 		}
-		if abs, err := filepath.Abs(resolved); err == nil {
-			resolved = abs
+		if !filepath.IsAbs(resolved) {
+			if abs, err := filepath.Abs(resolved); err == nil {
+				resolved = abs
+			}
 		}
 		return ParsedSource{Type: SourceTypeLocal, URL: resolved, LocalPath: resolved}, nil
 	}
@@ -450,18 +670,36 @@ func ParseSource(input string, opts ...ParseSourceOptions) (ParsedSource, error)
 		input = "https://" + input
 	}
 
-	if isHostedArtifactURL(input) {
+	envGHHost := ""
+	envGHLoaded := false
+	getEnvGHHost := func() string {
+		if !envGHLoaded {
+			envGHHost = GetGitHubHost()
+			envGHLoaded = true
+		}
+		return envGHHost
+	}
+
+	isHTTP := spIsHTTPURL(input)
+	var parsedURL *url.URL
+	if isHTTP {
+		if u, err := url.Parse(input); err == nil {
+			parsedURL = u
+		}
+	}
+
+	if parsedURL != nil && isHostedArtifactParsed(parsedURL) {
 		return ParsedSource{Type: SourceTypeDownload, URL: input}, nil
 	}
 
 	// Explicit GitHub Enterprise URL: generic git handling.
-	if GetGitHubHost() != "github.com" && spIsHTTPURL(input) {
-		if u, err := url.Parse(input); err == nil && IsGitHubHost(u.Host) && !strings.EqualFold(u.Host, "github.com") {
-			segs := spNonEmptySegments(u.Path)
+	if parsedURL != nil {
+		if gh := getEnvGHHost(); gh != "github.com" && strings.EqualFold(parsedURL.Host, gh) && !strings.EqualFold(parsedURL.Host, "github.com") {
+			segs := spNonEmptySegments(parsedURL.Path)
 			if len(segs) >= 2 {
 				owner := segs[0]
-				repo := spGitSuffixRe.ReplaceAllString(segs[1], "")
-				out := ParsedSource{Type: SourceTypeGit, URL: fmt.Sprintf("%s://%s/%s/%s.git", u.Scheme, u.Host, owner, repo)}
+				repo := strings.TrimSuffix(segs[1], ".git")
+				out := ParsedSource{Type: SourceTypeGit, URL: parsedURL.Scheme + "://" + parsedURL.Host + "/" + owner + "/" + repo + ".git"}
 				if len(segs) >= 4 && segs[2] == "tree" && segs[3] != "" {
 					out.Ref = segs[3]
 					if len(segs) > 4 {
@@ -480,27 +718,11 @@ func ParseSource(input string, opts ...ParseSourceOptions) (ParsedSource, error)
 	}
 
 	// GitHub SSH URL with branch (#2636).
-	if m := spSSHTreeRe.FindStringSubmatch(input); m != nil && IsGitHubHost(m[1]) {
-		out := ParsedSource{Type: SourceTypeGit, URL: fmt.Sprintf("git@%s:%s/%s.git", m[1], m[2], m[3]), Ref: m[4]}
-		if m[5] != "" {
-			sub, err := SanitizeSubpath(m[5])
-			if err != nil {
-				return ParsedSource{}, err
-			}
-			out.Subpath = sub
-		}
-		return out, nil
-	}
-
-	if ghPath, ok := pathOnHost(input, "github.com"); ok {
-		if m := spGHTreePathOnHost.FindStringSubmatch(ghPath); m != nil {
-			out := ParsedSource{
-				Type: SourceTypeGitHub,
-				URL:  fmt.Sprintf("https://github.com/%s/%s.git", m[1], m[2]),
-				Ref:  spFirstNonEmpty(m[3], fragmentRef),
-			}
-			if m[4] != "" {
-				sub, err := SanitizeSubpath(m[4])
+	if strings.HasPrefix(input, "git@") {
+		if m := spSSHTreeRe.FindStringSubmatch(input); m != nil && (strings.EqualFold(m[1], "github.com") || strings.EqualFold(m[1], getEnvGHHost())) {
+			out := ParsedSource{Type: SourceTypeGit, URL: "git@" + m[1] + ":" + m[2] + "/" + m[3] + ".git", Ref: m[4]}
+			if m[5] != "" {
+				sub, err := SanitizeSubpath(m[5])
 				if err != nil {
 					return ParsedSource{}, err
 				}
@@ -508,88 +730,140 @@ func ParseSource(input string, opts ...ParseSourceOptions) (ParsedSource, error)
 			}
 			return out, nil
 		}
-		if m := spGHRepoOnHost.FindStringSubmatch(ghPath); m != nil {
-			repo := spGitSuffixRe.ReplaceAllString(m[2], "")
+	}
+
+	if ghPath, ok := pathOnHost(input, "github.com"); ok {
+		if owner, repo, ref, sub, ok := matchGitHubTreePath(ghPath); ok {
+			out := ParsedSource{
+				Type: SourceTypeGitHub,
+				URL:  "https://github.com/" + owner + "/" + repo + ".git",
+				Ref:  spFirstNonEmpty(ref, fragmentRef),
+			}
+			if sub != "" {
+				cleanSub, err := SanitizeSubpath(sub)
+				if err != nil {
+					return ParsedSource{}, err
+				}
+				out.Subpath = cleanSub
+			}
+			return out, nil
+		}
+		if owner, repo, ok := matchGitHubRepoPath(ghPath); ok {
+			repo = strings.TrimSuffix(repo, ".git")
 			return ParsedSource{
 				Type: SourceTypeGitHub,
-				URL:  fmt.Sprintf("https://github.com/%s/%s.git", m[1], repo),
+				URL:  "https://github.com/" + owner + "/" + repo + ".git",
 				Ref:  fragmentRef,
 			}, nil
 		}
 	}
 
-	if m := spGLTreePathRe.FindStringSubmatch(input); m != nil && m[2] != "github.com" && m[3] != "" {
-		if _, _, _, isMirror := matchMirroredRepoPath("/" + m[3] + "/-/tree/" + m[4] + "/" + m[5]); !isMirror {
-			sub, err := SanitizeSubpath(m[5])
-			if err != nil {
-				return ParsedSource{}, err
+	if isHTTP && strings.Contains(input, "/-/tree/") {
+		if m := spGLTreePathRe.FindStringSubmatch(input); m != nil && m[2] != "github.com" && m[3] != "" {
+			if _, _, _, isMirror := matchMirroredRepoPath("/" + m[3] + "/-/tree/" + m[4] + "/" + m[5]); !isMirror {
+				sub, err := SanitizeSubpath(m[5])
+				if err != nil {
+					return ParsedSource{}, err
+				}
+				return ParsedSource{Type: SourceTypeGitLab,
+					URL: m[1] + "://" + m[2] + "/" + strings.TrimSuffix(m[3], ".git") + ".git",
+					Ref: spFirstNonEmpty(m[4], fragmentRef), Subpath: sub}, nil
 			}
-			return ParsedSource{Type: SourceTypeGitLab,
-				URL: fmt.Sprintf("%s://%s/%s.git", m[1], m[2], spGitSuffixRe.ReplaceAllString(m[3], "")),
-				Ref: spFirstNonEmpty(m[4], fragmentRef), Subpath: sub}, nil
 		}
-	}
-	if m := spGLTreeRe.FindStringSubmatch(input); m != nil && m[2] != "github.com" && m[3] != "" {
-		if _, _, _, isMirror := matchMirroredRepoPath("/" + m[3] + "/-/tree/" + m[4]); !isMirror {
-			return ParsedSource{Type: SourceTypeGitLab,
-				URL: fmt.Sprintf("%s://%s/%s.git", m[1], m[2], spGitSuffixRe.ReplaceAllString(m[3], "")),
-				Ref: spFirstNonEmpty(m[4], fragmentRef)}, nil
+		if m := spGLTreeRe.FindStringSubmatch(input); m != nil && m[2] != "github.com" && m[3] != "" {
+			if _, _, _, isMirror := matchMirroredRepoPath("/" + m[3] + "/-/tree/" + m[4]); !isMirror {
+				return ParsedSource{Type: SourceTypeGitLab,
+					URL: m[1] + "://" + m[2] + "/" + strings.TrimSuffix(m[3], ".git") + ".git",
+					Ref: spFirstNonEmpty(m[4], fragmentRef)}, nil
+			}
 		}
 	}
 	if glPath, ok := pathOnHost(input, "gitlab.com"); ok {
-		if m := spGLRepoOnHost.FindStringSubmatch(glPath); m != nil && strings.Contains(m[1], "/") {
-			return ParsedSource{Type: SourceTypeGitLab, URL: "https://gitlab.com/" + m[1] + ".git", Ref: fragmentRef}, nil
-		}
-	}
-
-	mirrored, err := parseMirroredRepoSource(input, fragmentRef, fragmentSkillFilter)
-	if err != nil {
-		return ParsedSource{}, err
-	}
-	if mirrored != nil {
-		return *mirrored, nil
-	}
-
-	az, err := parseAzureReposSource(input, fragmentRef, fragmentSkillFilter)
-	if err != nil {
-		return ParsedSource{}, err
-	}
-	if az != nil {
-		return *az, nil
-	}
-
-	githubHost := o.GitHubHost
-	if githubHost == "" {
-		githubHost = GetGitHubHost()
-	}
-	shorthandType := SourceTypeGitHub
-	if githubHost != "github.com" {
-		shorthandType = SourceTypeGit
-	}
-	shorthandOK := !strings.Contains(input, ":") && !strings.HasPrefix(input, ".") && !strings.HasPrefix(input, "/")
-
-	if m := spAtSkillRe.FindStringSubmatch(input); m != nil && shorthandOK {
-		u := fmt.Sprintf("https://%s/%s/%s.git", githubHost, m[1], m[2])
-		if fragmentRef == "" && fragmentSkillFilter == "" && IsVersionPin(m[3]) {
-			return ParsedSource{Type: shorthandType, URL: u, Ref: m[3]}, nil
-		}
-		return ParsedSource{Type: shorthandType, URL: u, Ref: fragmentRef,
-			SkillFilter: spFirstNonEmpty(fragmentSkillFilter, m[3])}, nil
-	}
-	if m := spShorthandRe.FindStringSubmatch(input); m != nil && shorthandOK {
-		out := ParsedSource{Type: shorthandType, URL: fmt.Sprintf("https://%s/%s/%s.git", githubHost, m[1], m[2]),
-			Ref: fragmentRef, SkillFilter: fragmentSkillFilter}
-		if m[3] != "" {
-			sub, err := SanitizeSubpath(m[3])
-			if err != nil {
-				return ParsedSource{}, err
+		if len(glPath) > 1 && glPath[0] == '/' {
+			body := strings.TrimSuffix(glPath[1:], "/")
+			body = strings.TrimSuffix(body, ".git")
+			if strings.Contains(body, "/") {
+				return ParsedSource{Type: SourceTypeGitLab, URL: "https://gitlab.com/" + body + ".git", Ref: fragmentRef}, nil
 			}
-			out.Subpath = sub
 		}
-		return out, nil
 	}
 
-	if isWellKnownURL(input) {
+	if parsedURL != nil {
+		mirrored, err := parseMirroredRepoParsed(parsedURL, fragmentRef, fragmentSkillFilter)
+		if err != nil {
+			return ParsedSource{}, err
+		}
+		if mirrored != nil {
+			return *mirrored, nil
+		}
+
+		az, err := parseAzureReposParsed(parsedURL, fragmentRef, fragmentSkillFilter)
+		if err != nil {
+			return ParsedSource{}, err
+		}
+		if az != nil {
+			return *az, nil
+		}
+	}
+
+	if !isHTTP && strings.IndexByte(input, ':') < 0 && !strings.HasPrefix(input, ".") && !strings.HasPrefix(input, "/") {
+		if slash1 := strings.IndexByte(input, '/'); slash1 > 0 && slash1 < len(input)-1 {
+			owner := input[:slash1]
+			rest := input[slash1+1:]
+			githubHost := o.GitHubHost
+			if githubHost == "" {
+				githubHost = getEnvGHHost()
+			}
+			shorthandType := SourceTypeGitHub
+			if githubHost != "github.com" {
+				shorthandType = SourceTypeGit
+			}
+			// ^([^/]+)/([^/@]+)@(.+)$
+			slash2 := strings.IndexByte(rest, '/')
+			if at := strings.IndexByte(rest, '@'); at > 0 && (slash2 < 0 || at < slash2) && at < len(rest)-1 {
+				repo := rest[:at]
+				afterAt := rest[at+1:]
+				u := "https://" + githubHost + "/" + owner + "/" + repo + ".git"
+				if fragmentRef == "" && fragmentSkillFilter == "" && IsVersionPin(afterAt) {
+					return ParsedSource{Type: shorthandType, URL: u, Ref: afterAt}, nil
+				}
+				return ParsedSource{Type: shorthandType, URL: u, Ref: fragmentRef,
+					SkillFilter: spFirstNonEmpty(fragmentSkillFilter, afterAt)}, nil
+			}
+			// ^([^/]+)/([^/]+)(?:/(.+?))?/?$
+			var repo, sub string
+			valid := true
+			if slash2 < 0 {
+				repo = rest
+			} else if slash2 == 0 {
+				valid = false
+			} else {
+				repo = rest[:slash2]
+				sub = rest[slash2+1:]
+				if len(sub) > 1 && sub[len(sub)-1] == '/' {
+					sub = sub[:len(sub)-1]
+				}
+			}
+			if valid && repo != "" {
+				out := ParsedSource{
+					Type:        shorthandType,
+					URL:         "https://" + githubHost + "/" + owner + "/" + repo + ".git",
+					Ref:         fragmentRef,
+					SkillFilter: fragmentSkillFilter,
+				}
+				if sub != "" {
+					cleanSub, err := SanitizeSubpath(sub)
+					if err != nil {
+						return ParsedSource{}, err
+					}
+					out.Subpath = cleanSub
+				}
+				return out, nil
+			}
+		}
+	}
+
+	if parsedURL != nil && isWellKnownParsed(input, parsedURL) {
 		return ParsedSource{Type: SourceTypeWellKnown, URL: input}, nil
 	}
 
@@ -614,7 +888,7 @@ func GetOwnerRepo(parsed ParsedSource) string {
 	u := parsed.URL
 	if strings.HasPrefix(u, "git@") {
 		if i := strings.IndexByte(u, ':'); i >= 0 {
-			p := spGitSuffixRe.ReplaceAllString(u[i+1:], "")
+			p := strings.TrimSuffix(u[i+1:], ".git")
 			if strings.Contains(p, "/") {
 				return p
 			}
@@ -622,12 +896,31 @@ func GetOwnerRepo(parsed ParsedSource) string {
 		return ""
 	}
 	if strings.HasPrefix(u, "ssh://") || spIsHTTPURL(u) {
+		if strings.IndexByte(u, '%') < 0 {
+			// Fast path without url.Parse when no percent-decoding is needed.
+			schemeEnd := strings.Index(u, "://")
+			rest := u[schemeEnd+3:]
+			if slash := strings.IndexByte(rest, '/'); slash >= 0 {
+				p := rest[slash+1:]
+				for i := 0; i < len(p); i++ {
+					if p[i] == '?' || p[i] == '#' {
+						p = p[:i]
+						break
+					}
+				}
+				p = strings.TrimSuffix(p, ".git")
+				if strings.IndexByte(p, '/') >= 0 {
+					return p
+				}
+			}
+			return ""
+		}
 		pu, err := url.Parse(u)
 		if err != nil {
 			return ""
 		}
 		p := strings.TrimPrefix(pu.Path, "/")
-		p = spGitSuffixRe.ReplaceAllString(p, "")
+		p = strings.TrimSuffix(p, ".git")
 		if strings.Contains(p, "/") {
 			return p
 		}
@@ -637,11 +930,11 @@ func GetOwnerRepo(parsed ParsedSource) string {
 
 // ParseOwnerRepo splits "owner/repo"; ok is false for any other shape.
 func ParseOwnerRepo(ownerRepo string) (owner, repo string, ok bool) {
-	parts := strings.Split(ownerRepo, "/")
-	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
+	o, r, found := strings.Cut(ownerRepo, "/")
+	if !found || o == "" || r == "" || strings.IndexByte(r, '/') >= 0 {
 		return "", "", false
 	}
-	return parts[0], parts[1], true
+	return o, r, true
 }
 
 // GitHubRepoMetadata holds repository metadata returned by GitHub's /repos/{owner}/{repo} API (#2711, #2713).

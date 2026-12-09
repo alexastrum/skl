@@ -23,8 +23,7 @@ var SearchAPIBase = "https://skills.sh"
 var searchHTTPClient = &http.Client{Timeout: 10 * time.Second}
 
 var (
-	githubOwnerPattern = regexp.MustCompile(`(?i)^[a-z0-9](?:[a-z0-9-]{0,38})$`)
-	ownerRepoPattern   = regexp.MustCompile(`^[^/@]+/[^/@]+$`)
+	ownerRepoPattern = regexp.MustCompile(`^[^/@]+/[^/@]+$`)
 )
 
 // FindOptions configures FindSkills / `skl find`.
@@ -57,6 +56,23 @@ var findOptionSpec = map[string]CLIOptionSpec{
 	"json":  {Type: CLIOptionBoolean, Short: "j"},
 }
 
+func isValidGitHubOwner(owner string) bool {
+	if len(owner) == 0 || len(owner) > 39 {
+		return false
+	}
+	c0 := owner[0]
+	if !((c0 >= 'a' && c0 <= 'z') || (c0 >= 'A' && c0 <= 'Z') || (c0 >= '0' && c0 <= '9')) {
+		return false
+	}
+	for i := 1; i < len(owner); i++ {
+		c := owner[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 // ParseFindOptions splits `skl find` arguments into a query (all non-flag words
 // joined by spaces) and options, collecting diagnostics for invalid --owner values (#2712).
 func ParseFindOptions(args []string) (string, FindOptions, []error) {
@@ -70,7 +86,7 @@ func ParseFindOptions(args []string) (string, FindOptions, []error) {
 	opts.JSON = cli.Bools["json"]
 	for _, rawOwner := range cli.Strings["owner"] {
 		owner := strings.ToLower(strings.TrimSpace(rawOwner))
-		if !githubOwnerPattern.MatchString(owner) {
+		if !isValidGitHubOwner(owner) {
 			errs = append(errs, ErrInvalidOptionValue("--owner", "a valid GitHub owner"))
 			continue
 		}
@@ -253,14 +269,24 @@ func FindSkills(opts FindOptions) ([]FoundSkill, error) {
 		return res.Skills, err
 	}
 	q := strings.ToLower(opts.Query)
+	var scoped [2][]InstalledSkill
+	var errs [2]error
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		scoped[1], errs[1] = ListInstalledSkills(ListOptions{Global: true, Cwd: opts.Cwd})
+	}()
+	scoped[0], errs[0] = ListInstalledSkills(ListOptions{Global: false, Cwd: opts.Cwd})
+	wg.Wait()
+
 	found := []FoundSkill{}
-	for _, global := range []bool{false, true} {
-		skills, err := ListInstalledSkills(ListOptions{Global: global, Cwd: opts.Cwd})
-		if err != nil {
+	for idx := 0; idx < 2; idx++ {
+		if errs[idx] != nil {
 			continue
 		}
-		for _, s := range skills {
-			if strings.Contains(strings.ToLower(s.Name), q) || strings.Contains(strings.ToLower(s.Description), q) {
+		for _, s := range scoped[idx] {
+			if q == "" || strings.Contains(strings.ToLower(s.Name), q) || strings.Contains(strings.ToLower(s.Description), q) {
 				found = append(found, FoundSkill{
 					Name:        s.Name,
 					Description: s.Description,

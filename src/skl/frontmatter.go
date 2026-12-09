@@ -1,13 +1,16 @@
 package skl
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
@@ -15,22 +18,60 @@ import (
 const utf8BOM = "\uFEFF"
 
 var (
-	fmSetNameRe      = regexp.MustCompile(`^(\x{FEFF}?---(\r?\n))(?s:(.*?))(\r?\n---(?:\r?\n|$))`)
-	fmLineSplitRe    = regexp.MustCompile(`\r?\n`)
-	fmNameKeyRe      = regexp.MustCompile(`^name\s*:`)
-	fmContinuationRe = regexp.MustCompile(`^[ \t]`)
-
-	// YAML 1.2 Core Schema plain-scalar patterns matching upstream `yaml` v2 stringify({ name }).
+	// YAML 1.2 Core Schema plain-scalar tag pattern matching upstream `yaml` v2 stringify({ name }).
 	// yaml.v3 quotes YAML 1.1 booleans (yes/no/on/off/y/n), underscored numbers, binary/octal
 	// variants, and ISO dates, and skips quoting >64-bit hex ints; matching YAML 1.2 keeps
 	// rewritten SKILL.md bytes and computedHash identical to upstream (#2722).
-	yaml12SafePlainRe = regexp.MustCompile(`^[A-Za-z0-9._][A-Za-z0-9._-]*$`)
-	yaml12CoreTagRe   = regexp.MustCompile(`^(?:~|null|Null|NULL|true|True|TRUE|false|False|FALSE|[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+|[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$`)
+	yaml12CoreTagRe = regexp.MustCompile(`^(?:~|null|Null|NULL|true|True|TRUE|false|False|FALSE|[-+]?[0-9]+|0o[0-7]+|0x[0-9a-fA-F]+|[-+]?(?:\.[0-9]+|[0-9]+(?:\.[0-9]*)?)(?:[eE][-+]?[0-9]+)?|[-+]?\.(?:inf|Inf|INF)|\.(?:nan|NaN|NAN))$`)
+
+	fmReadBufPool = sync.Pool{
+		New: func() interface{} {
+			b := make([]byte, 4096)
+			return &b
+		},
+	}
 )
 
+func isYAML12SafePlain(name string) bool {
+	if len(name) == 0 {
+		return false
+	}
+	c0 := name[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9') || c0 == '.' || c0 == '_') {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func isYAML12CoreTag(name string) bool {
+	if len(name) == 0 {
+		return false
+	}
+	switch name[0] {
+	case '~':
+		return name == "~"
+	case 'n', 'N':
+		return name == "null" || name == "Null" || name == "NULL"
+	case 't', 'T':
+		return name == "true" || name == "True" || name == "TRUE"
+	case 'f', 'F':
+		return name == "false" || name == "False" || name == "FALSE"
+	case '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '+', '-', '.':
+		return yaml12CoreTagRe.MatchString(name)
+	default:
+		return false
+	}
+}
+
 func formatYAML12NameLine(name string) string {
-	if yaml12SafePlainRe.MatchString(name) {
-		if yaml12CoreTagRe.MatchString(name) {
+	if isYAML12SafePlain(name) {
+		if isYAML12CoreTag(name) {
 			return "name: " + strconv.Quote(name)
 		}
 		return "name: " + name
@@ -41,45 +82,349 @@ func formatYAML12NameLine(name string) string {
 	return "name: " + strconv.Quote(name)
 }
 
+func isFMNameKeyLine(line string) bool {
+	if !strings.HasPrefix(line, "name") {
+		return false
+	}
+	i := 4
+	for i < len(line) && (line[i] == ' ' || line[i] == '\t' || line[i] == '\f' || line[i] == '\r') {
+		i++
+	}
+	return i < len(line) && line[i] == ':'
+}
+
 // SetFrontmatterName returns raw with its frontmatter `name` set to name, replacing the
 // existing value (including continuation lines of a multi-line scalar) or inserting it
 // first. Everything outside the name line is preserved byte for byte. Without frontmatter,
 // raw is returned unchanged (#2722).
 func SetFrontmatterName(raw, name string) string {
-	idx := fmSetNameRe.FindStringSubmatchIndex(raw)
-	if idx == nil {
+	off := 0
+	if strings.HasPrefix(raw, utf8BOM) {
+		off = len(utf8BOM)
+	}
+	if !strings.HasPrefix(raw[off:], "---") {
 		return raw
 	}
-	wholeEnd := idx[1]
-	open := raw[idx[2]:idx[3]]
-	eol := raw[idx[4]:idx[5]]
-	body := raw[idx[6]:idx[7]]
-	closeDelim := raw[idx[8]:idx[9]]
+	afterDashes := off + 3
+	var eol string
+	var bodyStart int
+	if strings.HasPrefix(raw[afterDashes:], "\r\n") {
+		eol = "\r\n"
+		bodyStart = afterDashes + 2
+	} else if strings.HasPrefix(raw[afterDashes:], "\n") {
+		eol = "\n"
+		bodyStart = afterDashes + 1
+	} else {
+		return raw
+	}
 
+	// Match lazy closing (\r?\n---(?:\r?\n|$)).
+	searchFrom := bodyStart
+	closeStart := -1
+	wholeEnd := -1
+	for {
+		idx := strings.Index(raw[searchFrom:], "\n---")
+		if idx < 0 {
+			return raw
+		}
+		nlPos := searchFrom + idx
+		afterClose := nlPos + 4
+		if afterClose == len(raw) {
+			closeStart = nlPos
+			wholeEnd = afterClose
+			break
+		}
+		if raw[afterClose] == '\n' {
+			closeStart = nlPos
+			wholeEnd = afterClose + 1
+			break
+		}
+		if strings.HasPrefix(raw[afterClose:], "\r\n") {
+			closeStart = nlPos
+			wholeEnd = afterClose + 2
+			break
+		}
+		searchFrom = nlPos + 1
+	}
+	if closeStart > bodyStart && raw[closeStart-1] == '\r' {
+		closeStart--
+	}
+
+	open := raw[:bodyStart]
+	body := raw[bodyStart:closeStart]
+	closeDelim := raw[closeStart:wholeEnd]
 	nameLine := formatYAML12NameLine(name)
 
-	lines := fmLineSplitRe.Split(body, -1)
+	// Fast line split on \r?\n into a stack-backed slice for typical small headers.
+	var lineBuf [16]string
+	lines := lineBuf[:0]
+	for start := 0; ; {
+		nl := strings.IndexByte(body[start:], '\n')
+		if nl < 0 {
+			lines = append(lines, body[start:])
+			break
+		}
+		end := start + nl
+		if end > start && body[end-1] == '\r' {
+			lines = append(lines, body[start:end-1])
+		} else {
+			lines = append(lines, body[start:end])
+		}
+		start = start + nl + 1
+	}
+
 	pos := -1
 	for i, line := range lines {
-		if fmNameKeyRe.MatchString(line) {
+		if isFMNameKeyLine(line) {
 			pos = i
 			break
 		}
 	}
+
+	var b strings.Builder
+	b.Grow(len(raw) + len(nameLine) + len(eol))
+	b.WriteString(open)
 	if pos == -1 {
-		lines = append([]string{nameLine}, lines...)
+		b.WriteString(nameLine)
+		for _, line := range lines {
+			b.WriteString(eol)
+			b.WriteString(line)
+		}
 	} else {
 		end := pos + 1
-		for end < len(lines) && fmContinuationRe.MatchString(lines[end]) {
+		for end < len(lines) && len(lines[end]) > 0 && (lines[end][0] == ' ' || lines[end][0] == '\t') {
 			end++
 		}
-		updated := make([]string, 0, len(lines)-(end-pos)+1)
-		updated = append(updated, lines[:pos]...)
-		updated = append(updated, nameLine)
-		updated = append(updated, lines[end:]...)
-		lines = updated
+		first := true
+		writeLine := func(s string) {
+			if !first {
+				b.WriteString(eol)
+			}
+			first = false
+			b.WriteString(s)
+		}
+		for i := 0; i < pos; i++ {
+			writeLine(lines[i])
+		}
+		writeLine(nameLine)
+		for i := end; i < len(lines); i++ {
+			writeLine(lines[i])
+		}
 	}
-	return open + strings.Join(lines, eol) + closeDelim + raw[wholeEnd:]
+	b.WriteString(closeDelim)
+	b.WriteString(raw[wholeEnd:])
+	return b.String()
+}
+
+func isYAML11Keyword(s string) bool {
+	if len(s) == 0 || len(s) > 5 {
+		return false
+	}
+	var lower [5]byte
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		lower[i] = c
+	}
+	switch string(lower[:len(s)]) {
+	case "y", "n", "yes", "no", "on", "off", "true", "false", "null", "nan", "inf":
+		return true
+	}
+	return false
+}
+
+func isSimpleYAMLKey(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	c0 := s[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || c0 == '_') {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+			return false
+		}
+	}
+	return !isYAML11Keyword(s)
+}
+
+func parseSimpleYAMLScalar(val string) (interface{}, bool) {
+	if len(val) == 0 {
+		return nil, false
+	}
+	for i := 0; i < len(val); i++ {
+		if val[i] < 0x20 || val[i] > 0x7e {
+			return nil, false
+		}
+	}
+	if val[0] == '"' {
+		if len(val) < 2 || val[len(val)-1] != '"' {
+			return nil, false
+		}
+		inner := val[1 : len(val)-1]
+		if strings.IndexByte(inner, '\\') >= 0 || strings.IndexByte(inner, '"') >= 0 {
+			return nil, false
+		}
+		return inner, true
+	}
+	if val[0] == '\'' {
+		if len(val) < 2 || val[len(val)-1] != '\'' {
+			return nil, false
+		}
+		inner := val[1 : len(val)-1]
+		if strings.IndexByte(inner, '\'') >= 0 {
+			return nil, false
+		}
+		return inner, true
+	}
+	if val == "true" {
+		return true, true
+	}
+	if val == "false" {
+		return false, true
+	}
+	c0 := val[0]
+	if !((c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z')) {
+		return nil, false
+	}
+	if isYAML11Keyword(val) {
+		return nil, false
+	}
+	if val[len(val)-1] == ':' {
+		return nil, false
+	}
+	for i := 0; i < len(val)-1; i++ {
+		if val[i] == ':' && val[i+1] == ' ' {
+			return nil, false
+		}
+		if val[i] == ' ' && val[i+1] == '#' {
+			return nil, false
+		}
+	}
+	return val, true
+}
+
+// tryParseSimpleFrontmatter parses common printable-ASCII flat or 1-level-nested YAML
+// mappings without invoking gopkg.in/yaml.v3. Any non-trivial syntax returns ok=false
+// so the caller falls back to yaml.Unmarshal with identical semantics.
+func tryParseSimpleFrontmatter(fm string) (map[string]interface{}, bool) {
+	data := make(map[string]interface{}, 6)
+	var nested map[string]interface{}
+	var nestedKey string
+	nestedIndent := 0
+	inNested := false
+
+	for pos := 0; pos <= len(fm); {
+		nl := strings.IndexByte(fm[pos:], '\n')
+		var line string
+		if nl < 0 {
+			line = fm[pos:]
+			pos = len(fm) + 1
+		} else {
+			line = fm[pos : pos+nl]
+			pos += nl + 1
+		}
+		if strings.IndexByte(line, '\r') >= 0 {
+			return nil, false
+		}
+		indent := 0
+		for indent < len(line) && line[indent] == ' ' {
+			indent++
+		}
+		if indent < len(line) && line[indent] == '\t' {
+			return nil, false
+		}
+		rest := line[indent:]
+		if len(rest) == 0 || rest[0] == '#' {
+			continue
+		}
+		if indent == 0 && (rest == "---" || rest == "..." || strings.HasPrefix(rest, "--- ") || strings.HasPrefix(rest, "... ")) {
+			return nil, false
+		}
+
+		if indent == 0 {
+			if inNested {
+				if len(nested) == 0 {
+					return nil, false
+				}
+				data[nestedKey] = nested
+				nested = nil
+				nestedKey = ""
+				nestedIndent = 0
+				inNested = false
+			}
+		} else {
+			if !inNested {
+				return nil, false
+			}
+			if nestedIndent == 0 {
+				nestedIndent = indent
+			} else if indent != nestedIndent {
+				return nil, false
+			}
+		}
+
+		colon := strings.IndexByte(rest, ':')
+		if colon <= 0 {
+			return nil, false
+		}
+		key := rest[:colon]
+		if !isSimpleYAMLKey(key) {
+			return nil, false
+		}
+		afterColon := rest[colon+1:]
+		// Trim trailing ASCII spaces only.
+		end := len(afterColon)
+		for end > 0 && afterColon[end-1] == ' ' {
+			end--
+		}
+		afterColon = afterColon[:end]
+
+		if len(afterColon) == 0 {
+			if inNested {
+				return nil, false
+			}
+			if _, dup := data[key]; dup {
+				return nil, false
+			}
+			inNested = true
+			nestedKey = key
+			nestedIndent = 0
+			nested = make(map[string]interface{}, 4)
+			continue
+		}
+		if afterColon[0] != ' ' {
+			return nil, false
+		}
+		valStart := 1
+		for valStart < len(afterColon) && afterColon[valStart] == ' ' {
+			valStart++
+		}
+		parsed, ok := parseSimpleYAMLScalar(afterColon[valStart:])
+		if !ok {
+			return nil, false
+		}
+		target := data
+		if inNested {
+			target = nested
+		}
+		if _, dup := target[key]; dup {
+			return nil, false
+		}
+		target[key] = parsed
+	}
+
+	if inNested {
+		if len(nested) == 0 {
+			return nil, false
+		}
+		data[nestedKey] = nested
+	}
+	return data, true
 }
 
 // ParseFrontmatter parses YAML frontmatter delimited by `---` from a raw markdown string.
@@ -92,8 +437,6 @@ func SetFrontmatterName(raw, name string) string {
 // JavaScript frontmatter (e.g. `---js`) is intentionally not supported to prevent RCE.
 // It returns the parsed metadata map, the remaining markdown content, and any YAML parse error.
 func ParseFrontmatter(raw string) (map[string]interface{}, string, error) {
-	data := make(map[string]interface{})
-
 	trimmedBOM := strings.TrimPrefix(raw, utf8BOM)
 
 	// Opening delimiter must be exact "---" followed by \n or \r\n
@@ -103,13 +446,13 @@ func ParseFrontmatter(raw string) (map[string]interface{}, string, error) {
 	} else if strings.HasPrefix(trimmedBOM, "---\n") {
 		afterOpen = trimmedBOM[len("---\n"):]
 	} else {
-		return data, raw, nil
+		return make(map[string]interface{}), raw, nil
 	}
 
 	// The lazy group ends at the first "\n---" (or "\r\n---", which starts one byte earlier).
 	closeIdx := strings.Index(afterOpen, "\n---")
 	if closeIdx < 0 {
-		return data, raw, nil
+		return make(map[string]interface{}), raw, nil
 	}
 	fmEnd := closeIdx
 	if fmEnd > 0 && afterOpen[fmEnd-1] == '\r' {
@@ -120,11 +463,19 @@ func ParseFrontmatter(raw string) (map[string]interface{}, string, error) {
 	remainingContent = strings.TrimPrefix(remainingContent, "\r")
 	remainingContent = strings.TrimPrefix(remainingContent, "\n")
 
-	normalizedFM := strings.ReplaceAll(frontmatterText, "\r\n", "\n")
+	normalizedFM := frontmatterText
+	if strings.IndexByte(frontmatterText, '\r') >= 0 {
+		normalizedFM = strings.ReplaceAll(frontmatterText, "\r\n", "\n")
+	}
 	if strings.TrimSpace(normalizedFM) == "" {
-		return data, remainingContent, nil
+		return make(map[string]interface{}), remainingContent, nil
 	}
 
+	if fast, ok := tryParseSimpleFrontmatter(normalizedFM); ok {
+		return fast, remainingContent, nil
+	}
+
+	data := make(map[string]interface{})
 	if err := yaml.Unmarshal([]byte(normalizedFM), &data); err != nil {
 		return make(map[string]interface{}), remainingContent, err
 	}
@@ -227,6 +578,96 @@ func ParseSkillMd(skillMdPath string, includeInternal bool) (*Skill, error) {
 		Description: description,
 		Path:        filepath.Dir(skillMdPath),
 		RawContent:  raw,
+		Metadata:    metadata,
+	}, nil
+}
+
+// readFrontmatterPrefix reads just enough of skillMdPath to cover the closing "\n---"
+// delimiter (avoiding reading large markdown bodies when callers only need metadata).
+func readFrontmatterPrefix(skillMdPath string) (string, error) {
+	f, err := os.Open(skillMdPath)
+	if err != nil {
+		return "", err
+	}
+	defer f.Close()
+
+	bp := fmReadBufPool.Get().(*[]byte)
+	buf := *bp
+	defer fmReadBufPool.Put(bp)
+
+	// Single read first; avoids a second read() syscall when closing "\n---" is in the first 4 KiB.
+	n, err := f.Read(buf)
+	if err != nil && err != io.EOF {
+		return "", err
+	}
+	if n < 8 && err != io.EOF {
+		more, merr := io.ReadFull(f, buf[n:])
+		n += more
+		if merr != nil && merr != io.EOF && merr != io.ErrUnexpectedEOF {
+			return "", merr
+		}
+		if merr == io.EOF || merr == io.ErrUnexpectedEOF {
+			err = io.EOF
+		}
+	}
+	chunk := buf[:n]
+	if bytes.HasPrefix(chunk, []byte(utf8BOM)) {
+		chunk = chunk[len(utf8BOM):]
+	}
+	openLen := 0
+	if bytes.HasPrefix(chunk, []byte("---\r\n")) {
+		openLen = 5
+	} else if bytes.HasPrefix(chunk, []byte("---\n")) {
+		openLen = 4
+	} else {
+		return "", nil
+	}
+	if idx := bytes.Index(chunk[openLen:], []byte("\n---")); idx >= 0 {
+		return string(buf[:n]), nil
+	}
+	if err == io.EOF {
+		return string(buf[:n]), nil
+	}
+	// Frontmatter exceeds 4 KiB; read the remainder.
+	rest, err := io.ReadAll(f)
+	if err != nil {
+		return "", err
+	}
+	full := make([]byte, n+len(rest))
+	copy(full, buf[:n])
+	copy(full[n:], rest)
+	return string(full), nil
+}
+
+// parseSkillMdMetadataOnly parses a SKILL.md without reading the full markdown body.
+// The returned Skill leaves RawContent empty.
+func parseSkillMdMetadataOnly(skillMdPath string, includeInternal bool) (*Skill, error) {
+	if err := checkSkillMdConfined(skillMdPath); err != nil {
+		return nil, err
+	}
+	prefix, err := readFrontmatterPrefix(skillMdPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read file: %w", err)
+	}
+	data, _, err := ParseFrontmatter(prefix)
+	if err != nil {
+		return nil, fmt.Errorf("YAML parse error: %w", err)
+	}
+	name, description, err := ValidateSkillMetadata(data)
+	if err != nil {
+		return nil, err
+	}
+	var metadata map[string]interface{}
+	if m, ok := data["metadata"].(map[string]interface{}); ok {
+		metadata = m
+	}
+	if IsInternalSkill(metadata) && !includeInternal && !ShouldInstallInternalSkills() {
+		return nil, nil
+	}
+	return &Skill{
+		Name:        name,
+		Description: description,
+		Path:        filepath.Dir(skillMdPath),
 		Metadata:    metadata,
 	}, nil
 }

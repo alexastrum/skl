@@ -12,71 +12,178 @@ import (
 )
 
 var (
-	nonAlphanumericRegex     = regexp.MustCompile(`[^a-z0-9._]+`)
-	leadingTrailingDotHyphen = regexp.MustCompile(`^[.\-]+|[.\-]+$`)
-
 	// Terminal escape & control sequence regexes matching upstream src/sanitize.ts (CWE-150).
 	oscRegex       = regexp.MustCompile("\x1b\\][\\s\\S]*?(?:\x07|\x1b\\\\)")
 	dcsPmApcRegex  = regexp.MustCompile("\x1b[P^_][\\s\\S]*?(?:\x1b\\\\)")
 	csiRegex       = regexp.MustCompile("\x1b\\[[\\x30-\\x3f]*[\\x20-\\x2f]*[\\x40-\\x7e]")
 	simpleEscRegex = regexp.MustCompile("\x1b[\\x20-\\x7e]")
-	crlfCollapseRe = regexp.MustCompile(`[\r\n]+`)
 )
+
+func isSanitizeNameKeep(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_'
+}
 
 // SanitizeName sanitizes a filename/directory name to prevent path traversal attacks
 // and ensures it follows kebab-case convention, matching upstream sanitizeName byte-for-byte.
 func SanitizeName(name string) string {
-	lower := strings.ToLower(name)
-	// Replace sequence of characters that are NOT a-z, 0-9, . or _ with a single hyphen
-	sanitized := nonAlphanumericRegex.ReplaceAllString(lower, "-")
-	// Strip leading/trailing dots and hyphens
-	sanitized = leadingTrailingDotHyphen.ReplaceAllString(sanitized, "")
-
-	if len(sanitized) > 255 {
-		sanitized = sanitized[:255]
-	}
-
-	if sanitized == "" {
+	if name == "" {
 		return "unnamed-skill"
 	}
-	return sanitized
+	// Fast path: already lowercase clean ASCII within 255 bytes with no consecutive '-'
+	// and no leading/trailing '.' or '-'.
+	allASCII := true
+	clean := len(name) <= 255 && name[0] != '.' && name[0] != '-' && name[len(name)-1] != '.' && name[len(name)-1] != '-'
+	prevDash := false
+	for i := 0; i < len(name); i++ {
+		b := name[i]
+		if b >= 0x80 {
+			allASCII = false
+			clean = false
+			break
+		}
+		if clean {
+			if isSanitizeNameKeep(b) {
+				prevDash = false
+			} else if b == '-' && !prevDash {
+				prevDash = true
+			} else {
+				clean = false
+			}
+		}
+	}
+	if clean {
+		return name
+	}
+
+	src := name
+	if !allASCII {
+		// Non-ASCII characters (e.g. U+212A Kelvin sign -> 'k') need full Unicode lowering.
+		src = strings.ToLower(name)
+	}
+
+	var stack [256]byte
+	var buf []byte
+	if len(src) <= len(stack) {
+		buf = stack[:0]
+	} else {
+		buf = make([]byte, 0, len(src))
+	}
+	inDash := false
+	for i := 0; i < len(src); i++ {
+		b := src[i]
+		if allASCII && b >= 'A' && b <= 'Z' {
+			b += 'a' - 'A'
+		}
+		if isSanitizeNameKeep(b) {
+			buf = append(buf, b)
+			inDash = false
+		} else if !inDash {
+			buf = append(buf, '-')
+			inDash = true
+		}
+	}
+	start := 0
+	for start < len(buf) && (buf[start] == '.' || buf[start] == '-') {
+		start++
+	}
+	end := len(buf)
+	for end > start && (buf[end-1] == '.' || buf[end-1] == '-') {
+		end--
+	}
+	buf = buf[start:end]
+	if len(buf) > 255 {
+		buf = buf[:255]
+	}
+	if len(buf) == 0 {
+		return "unnamed-skill"
+	}
+	return string(buf)
 }
 
 // StripTerminalEscapes strips all terminal escape sequences and dangerous control characters
 // from a string (keeping \t and \n), defending against CWE-150 terminal escape injection.
 func StripTerminalEscapes(str string) string {
-	s := oscRegex.ReplaceAllString(str, "")
-	s = dcsPmApcRegex.ReplaceAllString(s, "")
-	s = csiRegex.ReplaceAllString(s, "")
-	s = simpleEscRegex.ReplaceAllString(s, "")
+	// Fast path: printable ASCII plus \t and \n needs no escaping or allocation.
+	hasSpecial := false
+	hasESC := false
+	for i := 0; i < len(str); i++ {
+		b := str[i]
+		if (b >= 0x20 && b <= 0x7e) || b == '\t' || b == '\n' {
+			continue
+		}
+		hasSpecial = true
+		if b == 0x1b {
+			hasESC = true
+			break
+		}
+	}
+	if !hasSpecial {
+		return str
+	}
+
+	s := str
+	if hasESC {
+		s = oscRegex.ReplaceAllString(s, "")
+		s = dcsPmApcRegex.ReplaceAllString(s, "")
+		s = csiRegex.ReplaceAllString(s, "")
+		s = simpleEscRegex.ReplaceAllString(s, "")
+	}
 
 	// Strip C1 control codes (U+0080..U+009F and standalone raw bytes 0x80..0x9F)
 	// and C0/DEL control chars except \t (0x09) and \n (0x0A), while preserving valid UTF-8 runes.
 	var b strings.Builder
-	b.Grow(len(s))
+	spanStart := 0
+	dirty := false
 	for i := 0; i < len(s); {
-		r, size := utf8.DecodeRuneInString(s[i:])
-		if r == utf8.RuneError && size == 1 {
-			raw := s[i]
-			i++
-			if raw >= 0x80 && raw <= 0x9f {
+		c := s[i]
+		if c < 0x80 {
+			if (c >= 0x20 && c <= 0x7e) || c == '\t' || c == '\n' {
+				i++
 				continue
 			}
-			b.WriteByte(raw)
+			// Intentional divergence: upstream CONTROL_RE (\x0d-\x1a, \x1c-\x1f) leaves a lone ESC (0x1b)
+			// in place; skl also strips it, since a stray ESC can still start a sequence in the
+			// terminal it is printed to. Kept as the safer behavior.
+			if !dirty {
+				b.Grow(len(s))
+				dirty = true
+			}
+			b.WriteString(s[spanStart:i])
+			i++
+			spanStart = i
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			if c >= 0x80 && c <= 0x9f {
+				if !dirty {
+					b.Grow(len(s))
+					dirty = true
+				}
+				b.WriteString(s[spanStart:i])
+				i++
+				spanStart = i
+				continue
+			}
+			i++
+			continue
+		}
+		if r >= 0x80 && r <= 0x9f {
+			if !dirty {
+				b.Grow(len(s))
+				dirty = true
+			}
+			b.WriteString(s[spanStart:i])
+			i += size
+			spanStart = i
 			continue
 		}
 		i += size
-		if r >= 0x80 && r <= 0x9f {
-			continue
-		}
-		// Intentional divergence: upstream CONTROL_RE (\x0d-\x1a, \x1c-\x1f) leaves a lone ESC (0x1b)
-		// in place; skl also strips it, since a stray ESC can still start a sequence in the
-		// terminal it is printed to. Kept as the safer behavior.
-		if (r >= 0x00 && r <= 0x08) || r == 0x0b || r == 0x0c || (r >= 0x0d && r <= 0x1f) || r == 0x7f {
-			continue
-		}
-		b.WriteRune(r)
 	}
+	if !dirty {
+		return s
+	}
+	b.WriteString(s[spanStart:])
 	return b.String()
 }
 
@@ -84,8 +191,49 @@ func StripTerminalEscapes(str string) string {
 // single-line terminal display by stripping terminal escapes, collapsing newlines into spaces,
 // and trimming surrounding whitespace.
 func SanitizeMetadata(str string) string {
+	// Fast path: single-line printable ASCII (0x20..0x7e) only needs space trimming.
+	allPrintable := true
+	for i := 0; i < len(str); i++ {
+		b := str[i]
+		if b < 0x20 || b > 0x7e {
+			allPrintable = false
+			break
+		}
+	}
+	if allPrintable {
+		start := 0
+		for start < len(str) && str[start] == ' ' {
+			start++
+		}
+		end := len(str)
+		for end > start && str[end-1] == ' ' {
+			end--
+		}
+		return str[start:end]
+	}
+
 	cleaned := StripTerminalEscapes(str)
-	cleaned = crlfCollapseRe.ReplaceAllString(cleaned, " ")
+	if strings.IndexByte(cleaned, '\n') >= 0 || strings.IndexByte(cleaned, '\r') >= 0 {
+		var b strings.Builder
+		b.Grow(len(cleaned))
+		inNL := false
+		spanStart := 0
+		for i := 0; i < len(cleaned); i++ {
+			c := cleaned[i]
+			if c == '\n' || c == '\r' {
+				if !inNL {
+					b.WriteString(cleaned[spanStart:i])
+					b.WriteByte(' ')
+					inNL = true
+				}
+				spanStart = i + 1
+			} else {
+				inNL = false
+			}
+		}
+		b.WriteString(cleaned[spanStart:])
+		cleaned = b.String()
+	}
 	return strings.TrimSpace(cleaned)
 }
 
@@ -1424,6 +1572,18 @@ func ResolveAgentConfigWithEnv(t AgentType, env AgentEnv) (AgentConfig, bool) {
 }
 
 func orderedAgentTypes(agentsMap map[AgentType]AgentConfig) []AgentType {
+	if len(agentsMap) == len(AllAgentTypes) {
+		allMatch := true
+		for _, k := range AllAgentTypes {
+			if _, ok := agentsMap[k]; !ok {
+				allMatch = false
+				break
+			}
+		}
+		if allMatch {
+			return AllAgentTypes[:len(AllAgentTypes):len(AllAgentTypes)]
+		}
+	}
 	seen := make(map[AgentType]bool, len(agentsMap))
 	order := make([]AgentType, 0, len(agentsMap))
 	for _, k := range AllAgentTypes {

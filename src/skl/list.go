@@ -6,15 +6,60 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
+	"runtime"
 	"sort"
 	"strings"
 )
 
-var (
-	lcWhitespaceRun = regexp.MustCompile(`\s+`)
-	lcLegacyUnsafe  = regexp.MustCompile(`[/\\:\x00]`)
-)
+func legacySkillFolderName(skillName string) string {
+	allASCII := true
+	clean := true
+	for i := 0; i < len(skillName); i++ {
+		c := skillName[i]
+		if c >= 0x80 {
+			allASCII = false
+			clean = false
+			break
+		}
+		if (c >= 'A' && c <= 'Z') || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '/' || c == '\\' || c == ':' || c == 0 {
+			clean = false
+		}
+	}
+	if clean {
+		return skillName
+	}
+	src := skillName
+	if !allASCII {
+		src = strings.ToLower(skillName)
+	}
+	var stack [128]byte
+	var buf []byte
+	if len(src) <= len(stack) {
+		buf = stack[:0]
+	} else {
+		buf = make([]byte, 0, len(src))
+	}
+	inWS := false
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if allASCII && c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
+			if !inWS {
+				buf = append(buf, '-')
+				inWS = true
+			}
+			continue
+		}
+		inWS = false
+		if c == '/' || c == '\\' || c == ':' || c == 0 {
+			continue
+		}
+		buf = append(buf, c)
+	}
+	return string(buf)
+}
 
 var listOptionSpec = map[string]CLIOptionSpec{
 	"global":  {Type: CLIOptionBoolean, Short: "g"},
@@ -130,8 +175,9 @@ func lcHasSkillMd(dir string) bool {
 }
 
 // parseInstalledSkillMd parses an installed SKILL.md, requiring name and description.
+// Only the frontmatter prefix is read because callers never use Skill.RawContent.
 func parseInstalledSkillMd(skillMdPath string) *Skill {
-	skill, err := ParseSkillMd(skillMdPath, false)
+	skill, err := parseSkillMdMetadataOnly(skillMdPath, false)
 	if err != nil || skill == nil || skill.Name == "" || skill.Description == "" {
 		return nil
 	}
@@ -142,6 +188,206 @@ type listScope struct {
 	global    bool
 	path      string
 	agentType AgentType
+}
+
+// listDirCache memoizes os.ReadDir, symlink resolution, and parsed SKILL.md headers per
+// directory during a single ListInstalledSkills call, turning O(S^2 * A) rescans in
+// agentHasSkill into O(S + A).
+type listDirCache struct {
+	dirs            map[string]*listDirEntry
+	parsedByRealDir map[string]*Skill
+}
+
+type listDirEntry struct {
+	exists        bool
+	realBase      string
+	entries       []os.DirEntry
+	byName        map[string]os.DirEntry
+	statOK        map[string]bool
+	parsedEntries []*Skill
+	skillsLoaded  bool
+	skillNames    map[string]bool
+}
+
+func newListDirCache() *listDirCache {
+	return &listDirCache{
+		dirs:            make(map[string]*listDirEntry, 16),
+		parsedByRealDir: make(map[string]*Skill, 64),
+	}
+}
+
+func (c *listDirCache) getDir(dir string) *listDirEntry {
+	if d, ok := c.dirs[dir]; ok {
+		return d
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		d := &listDirEntry{exists: false}
+		c.dirs[dir] = d
+		return d
+	}
+	realBase := dir
+	if rb, err := filepath.EvalSymlinks(dir); err == nil {
+		realBase = rb
+	}
+	byName := make(map[string]os.DirEntry, len(entries))
+	for _, e := range entries {
+		byName[e.Name()] = e
+	}
+	d := &listDirEntry{
+		exists:   true,
+		realBase: realBase,
+		entries:  entries,
+		byName:   byName,
+	}
+	c.dirs[dir] = d
+	return d
+}
+
+func (c *listDirCache) loadSkills(dir string) *listDirEntry {
+	d := c.getDir(dir)
+	if !d.exists || d.skillsLoaded {
+		return d
+	}
+	d.skillsLoaded = true
+	d.parsedEntries = make([]*Skill, len(d.entries))
+	d.skillNames = make(map[string]bool, len(d.entries))
+
+	type workItem struct {
+		idx     int
+		mdPath  string
+		realDir string
+	}
+	var toParse []workItem
+	for i, e := range d.entries {
+		typ := e.Type()
+		fullPath := filepath.Join(dir, e.Name())
+		var realDir string
+		if typ.IsDir() {
+			realDir = filepath.Join(d.realBase, e.Name())
+		} else if typ&os.ModeSymlink != 0 {
+			// Fast path: 1-syscall Readlink lookup against already-parsed canonical dirs
+			// avoids full EvalSymlinks ancestor traversal on every linked agent skill.
+			if target, lerr := os.Readlink(fullPath); lerr == nil {
+				resolved := target
+				if !filepath.IsAbs(resolved) {
+					resolved = filepath.Clean(filepath.Join(d.realBase, resolved))
+				} else {
+					resolved = filepath.Clean(resolved)
+				}
+				if cached, ok := c.parsedByRealDir[resolved]; ok {
+					d.parsedEntries[i] = cached
+					if cached != nil {
+						d.skillNames[cached.Name] = true
+					}
+					continue
+				}
+			}
+			rd, err := filepath.EvalSymlinks(fullPath)
+			if err != nil {
+				continue
+			}
+			st, err := os.Stat(rd)
+			if err != nil || !st.IsDir() {
+				continue
+			}
+			realDir = rd
+		} else {
+			continue
+		}
+		if cached, ok := c.parsedByRealDir[realDir]; ok {
+			d.parsedEntries[i] = cached
+			if cached != nil {
+				d.skillNames[cached.Name] = true
+			}
+			continue
+		}
+		toParse = append(toParse, workItem{
+			idx:     i,
+			mdPath:  filepath.Join(fullPath, "SKILL.md"),
+			realDir: realDir,
+		})
+	}
+	if len(toParse) > 4 {
+		results := make([]*Skill, len(toParse))
+		fpMapConcurrent(len(toParse), localIOConcurrency(len(toParse)), func(j int) {
+			results[j] = parseInstalledSkillMd(toParse[j].mdPath)
+		})
+		for j, it := range toParse {
+			s := results[j]
+			c.parsedByRealDir[it.realDir] = s
+			d.parsedEntries[it.idx] = s
+			if s != nil {
+				d.skillNames[s.Name] = true
+			}
+		}
+	} else {
+		for _, it := range toParse {
+			s := parseInstalledSkillMd(it.mdPath)
+			c.parsedByRealDir[it.realDir] = s
+			d.parsedEntries[it.idx] = s
+			if s != nil {
+				d.skillNames[s.Name] = true
+			}
+		}
+	}
+	return d
+}
+
+func (c *listDirCache) entryExists(base string, d *listDirEntry, name string) bool {
+	if !d.exists {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) {
+		candidate := filepath.Join(base, name)
+		if !lcIsPathSafe(base, candidate) {
+			return false
+		}
+		_, err := os.Stat(candidate)
+		return err == nil
+	}
+	if e, ok := d.byName[name]; ok {
+		if e.Type()&os.ModeSymlink == 0 {
+			return true
+		}
+		if d.statOK == nil {
+			d.statOK = make(map[string]bool)
+		}
+		if ok, cached := d.statOK[name]; cached {
+			return ok
+		}
+		_, err := os.Stat(filepath.Join(base, name))
+		d.statOK[name] = err == nil
+		return err == nil
+	}
+	// Preserve case-insensitive matching on macOS/Windows filesystems.
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		candidate := filepath.Join(base, name)
+		if !lcIsPathSafe(base, candidate) {
+			return false
+		}
+		_, err := os.Stat(candidate)
+		return err == nil
+	}
+	return false
+}
+
+func (c *listDirCache) baseHasSkill(base, folderName, sanitizedName, legacyName, skillName string) bool {
+	d := c.getDir(base)
+	if !d.exists {
+		return false
+	}
+	if folderName != "" && c.entryExists(base, d, folderName) {
+		return true
+	}
+	if sanitizedName != "" && sanitizedName != folderName && c.entryExists(base, d, sanitizedName) {
+		return true
+	}
+	if legacyName != "" && legacyName != folderName && legacyName != sanitizedName && c.entryExists(base, d, legacyName) {
+		return true
+	}
+	c.loadSkills(base)
+	return d.skillNames[skillName]
 }
 
 // ListInstalledSkills scans the canonical directory plus every detected (or present
@@ -157,11 +403,14 @@ func ListInstalledSkills(opts ListOptions) ([]InstalledSkill, error) {
 	if len(filter) == 0 && len(opts.Agent) > 0 {
 		filter = opts.Agent
 	}
+	var filterSet map[AgentType]bool
 	if len(filter) > 0 {
-		var valid []AgentType
+		valid := make([]AgentType, 0, len(filter))
+		filterSet = make(map[AgentType]bool, len(filter))
 		for _, a := range filter {
 			if _, ok := Agents[a]; ok {
 				valid = append(valid, a)
+				filterSet[a] = true
 			}
 		}
 		if len(valid) == 0 {
@@ -172,75 +421,113 @@ func ListInstalledSkills(opts ListOptions) ([]InstalledSkill, error) {
 
 	detected := DetectInstalledAgents(cwd)
 	agentsToCheck := detected
+	checkedSet := make(map[AgentType]bool, len(detected)+len(filter))
 	if len(filter) > 0 {
-		agentsToCheck = nil
+		agentsToCheck = make([]AgentType, 0, len(filter))
 		for _, a := range detected {
-			if containsAgent(filter, a) {
+			if filterSet[a] {
 				agentsToCheck = append(agentsToCheck, a)
+				checkedSet[a] = true
 			}
 		}
 		// An explicitly requested universal agent reads the canonical dir, so it is
 		// attributable even when its home folder was not detected.
 		for _, a := range filter {
-			if IsUniversalAgent(a) && a != AgentUniversal && !containsAgent(agentsToCheck, a) {
+			if IsUniversalAgent(a) && a != AgentUniversal && !checkedSet[a] {
 				agentsToCheck = append(agentsToCheck, a)
+				checkedSet[a] = true
 			}
+		}
+	} else {
+		for _, a := range detected {
+			checkedSet[a] = true
 		}
 	}
 
 	isGlobal := opts.Global
-	scopes := []listScope{{global: isGlobal, path: GetCanonicalSkillsDir(isGlobal, cwd)}}
-	hasScope := func(p string) bool {
-		for _, s := range scopes {
-			if s.global == isGlobal && s.path == p {
-				return true
-			}
-		}
-		return false
-	}
+	canonicalBase := GetCanonicalSkillsDir(isGlobal, cwd)
+	scopes := []listScope{{global: isGlobal, path: canonicalBase}}
+	scopeSet := map[string]bool{canonicalBase: true}
 	for _, a := range agentsToCheck {
 		cfg := Agents[a]
 		if isGlobal && cfg.GlobalSkillsDir == "" {
 			continue
 		}
 		dir := lcAgentNativeDir(a, isGlobal, cwd)
-		if !hasScope(dir) {
+		if !scopeSet[dir] {
+			scopeSet[dir] = true
 			scopes = append(scopes, listScope{global: isGlobal, path: dir, agentType: a})
 		}
 		if a == "eve" && !isGlobal {
 			for _, sub := range GetEveSubagents(cwd) {
 				subDir := GetEveSubagentSkillsDir(sub, cwd)
-				if !hasScope(subDir) {
+				if !scopeSet[subDir] {
+					scopeSet[subDir] = true
 					scopes = append(scopes, listScope{global: false, path: subDir, agentType: a})
 				}
 			}
 		}
 	}
 	// Fallback: agents not detected but whose skills dir exists (installed with --agent).
+	// On case-sensitive Unix systems, read cwd's top-level entries once to skip stat()ing
+	// ~60 nonexistent agent project roots.
+	var cwdRoots map[string]bool
+	if !isGlobal && runtime.GOOS != "darwin" && runtime.GOOS != "windows" {
+		if entries, err := os.ReadDir(cwd); err == nil {
+			cwdRoots = make(map[string]bool, len(entries))
+			for _, e := range entries {
+				cwdRoots[e.Name()] = true
+			}
+		}
+	}
 	for _, k := range sortedAgentKeys() {
 		a := AgentType(k)
 		if a == AgentUniversal {
 			continue
 		}
-		if len(filter) > 0 && !containsAgent(filter, a) {
+		if len(filter) > 0 && !filterSet[a] {
 			continue
 		}
-		if containsAgent(agentsToCheck, a) {
+		if checkedSet[a] {
 			continue
 		}
 		cfg := Agents[a]
 		if isGlobal && cfg.GlobalSkillsDir == "" {
 			continue
 		}
+		if cwdRoots != nil && !cwdRoots[agentRootSegment(cfg.SkillsDir)] {
+			continue
+		}
 		dir := lcAgentNativeDir(a, isGlobal, cwd)
-		if hasScope(dir) {
+		if scopeSet[dir] {
 			continue
 		}
 		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			scopeSet[dir] = true
 			scopes = append(scopes, listScope{global: isGlobal, path: dir, agentType: a})
 		}
 	}
 
+	// Precompute each checked agent's effective base dir once (avoids reloading config.json).
+	type checkedAgentBase struct {
+		agent       AgentType
+		base        string
+		isCanonical bool
+	}
+	agentBases := make([]checkedAgentBase, 0, len(agentsToCheck))
+	for _, a := range agentsToCheck {
+		if isGlobal && Agents[a].GlobalSkillsDir == "" {
+			continue
+		}
+		base := agentBaseDirWithCanonical(a, isGlobal, cwd, "", canonicalBase)
+		agentBases = append(agentBases, checkedAgentBase{
+			agent:       a,
+			base:        base,
+			isCanonical: base == canonicalBase,
+		})
+	}
+
+	cache := newListDirCache()
 	var order []string
 	byKey := map[string]*InstalledSkill{}
 	addAgent := func(s *InstalledSkill, a AgentType) {
@@ -250,23 +537,20 @@ func ListInstalledSkills(opts ListOptions) ([]InstalledSkill, error) {
 	}
 
 	for _, scope := range scopes {
-		entries, err := os.ReadDir(scope.path)
-		if err != nil {
+		d := cache.loadSkills(scope.path)
+		if !d.exists {
 			continue
 		}
 		scopeKey := "project"
 		if scope.global {
 			scopeKey = "global"
 		}
-		for _, entry := range entries {
-			skillDir := filepath.Join(scope.path, entry.Name())
-			if !isDirOrSymlinkToDir(entry, skillDir) || !lcHasSkillMd(skillDir) {
-				continue
-			}
-			skill := parseInstalledSkillMd(filepath.Join(skillDir, "SKILL.md"))
+		for i, entry := range d.entries {
+			skill := d.parsedEntries[i]
 			if skill == nil {
 				continue
 			}
+			skillDir := filepath.Join(scope.path, entry.Name())
 			key := scopeKey + ":" + skill.Name
 			newSkill := func(agents []AgentType) {
 				if agents == nil {
@@ -292,13 +576,21 @@ func ListInstalledSkills(opts ListOptions) ([]InstalledSkill, error) {
 				continue
 			}
 
+			sanitizedName := SanitizeName(skill.Name)
+			legacyName := ""
+			legacyComputed := false
 			var installedAgents []AgentType
-			for _, a := range agentsToCheck {
-				if scope.global && Agents[a].GlobalSkillsDir == "" {
+			for _, ab := range agentBases {
+				if ab.isCanonical {
+					installedAgents = append(installedAgents, ab.agent)
 					continue
 				}
-				if agentHasSkill(a, scope.global, cwd, entry.Name(), skill.Name) {
-					installedAgents = append(installedAgents, a)
+				if !legacyComputed {
+					legacyName = legacySkillFolderName(skill.Name)
+					legacyComputed = true
+				}
+				if cache.baseHasSkill(ab.base, entry.Name(), sanitizedName, legacyName, skill.Name) {
+					installedAgents = append(installedAgents, ab.agent)
 				}
 			}
 			if existing, ok := byKey[key]; ok {
@@ -322,35 +614,7 @@ func ListInstalledSkills(opts ListOptions) ([]InstalledSkill, error) {
 // name candidates, then by scanning SKILL.md names.
 func agentHasSkill(agentType AgentType, global bool, cwd, folderName, skillName string) bool {
 	base := GetAgentBaseDir(agentType, global, cwd, "")
-	legacy := lcLegacyUnsafe.ReplaceAllString(lcWhitespaceRun.ReplaceAllString(strings.ToLower(skillName), "-"), "")
-	seen := map[string]bool{}
-	for _, name := range []string{folderName, SanitizeName(skillName), legacy} {
-		if name == "" || seen[name] {
-			continue
-		}
-		seen[name] = true
-		candidate := filepath.Join(base, name)
-		if !lcIsPathSafe(base, candidate) {
-			continue
-		}
-		if _, err := os.Stat(candidate); err == nil {
-			return true
-		}
-	}
-	entries, err := os.ReadDir(base)
-	if err != nil {
-		return false
-	}
-	for _, e := range entries {
-		candidate := filepath.Join(base, e.Name())
-		if !isDirOrSymlinkToDir(e, candidate) || !lcIsPathSafe(base, candidate) || !lcHasSkillMd(candidate) {
-			continue
-		}
-		if s := parseInstalledSkillMd(filepath.Join(candidate, "SKILL.md")); s != nil && s.Name == skillName {
-			return true
-		}
-	}
-	return false
+	return newListDirCache().baseHasSkill(base, folderName, SanitizeName(skillName), legacySkillFolderName(skillName), skillName)
 }
 
 // ShortenPath replaces the home dir with ~ and cwd with . for display.
@@ -536,17 +800,35 @@ func runList(args []string, cwd string, stdout, stderr io.Writer) int {
 	}
 
 	modifiedNames := map[string]bool{}
-	if !opts.Global {
+	if !opts.Global && len(installed) > 0 {
+		type checkItem struct {
+			name  string
+			dir   string
+			entry LocalSkillLockEntry
+		}
+		checks := make([]checkItem, 0, len(installed))
 		for _, s := range installed {
 			e, ok := getLock(s.Name)
 			if !ok {
 				continue
 			}
-			state := GetLockedSkillState(s.Name, LocalSkillLockEntry{
-				Source: e.Source, SourceType: e.SourceType, ComputedHash: e.ComputedHash,
-			}, cwd, s.CanonicalPath)
-			if state == "modified" {
-				modifiedNames[s.Name] = true
+			checks = append(checks, checkItem{
+				name:  s.Name,
+				dir:   s.CanonicalPath,
+				entry: LocalSkillLockEntry{Source: e.Source, SourceType: e.SourceType, ComputedHash: e.ComputedHash},
+			})
+		}
+		isMod := make([]bool, len(checks))
+		if len(checks) > 1 {
+			fpMapConcurrent(len(checks), localIOConcurrency(len(checks)), func(i int) {
+				isMod[i] = GetLockedSkillState(checks[i].name, checks[i].entry, cwd, checks[i].dir) == "modified"
+			})
+		} else if len(checks) == 1 {
+			isMod[0] = GetLockedSkillState(checks[0].name, checks[0].entry, cwd, checks[0].dir) == "modified"
+		}
+		for i, mod := range isMod {
+			if mod {
+				modifiedNames[checks[i].name] = true
 			}
 		}
 	}

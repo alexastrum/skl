@@ -105,23 +105,118 @@ func fpIsPathWithin(base, target string) bool {
 }
 
 func fpNormalizeSkillName(name string) string {
-	return wsUnderscoreRe.ReplaceAllString(strings.ToLower(name), "-")
+	allASCII := true
+	clean := true
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 0x80 {
+			allASCII = false
+			clean = false
+			break
+		}
+		if (c >= 'A' && c <= 'Z') || c == '_' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
+			clean = false
+		}
+	}
+	if clean {
+		return name
+	}
+	src := name
+	if !allASCII {
+		src = strings.ToLower(name)
+	}
+	var stack [128]byte
+	var buf []byte
+	if len(src) <= len(stack) {
+		buf = stack[:0]
+	} else {
+		buf = make([]byte, 0, len(src))
+	}
+	inSep := false
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if allASCII && c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c == '_' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
+			if !inSep {
+				buf = append(buf, '-')
+				inSep = true
+			}
+			continue
+		}
+		inSep = false
+		buf = append(buf, c)
+	}
+	return string(buf)
 }
-
-var (
-	wsUnderscoreRe = regexp.MustCompile(`[\s_]+`)
-	nonSlugRe      = regexp.MustCompile(`[^a-z0-9-]`)
-	multiDashRe    = regexp.MustCompile(`-+`)
-)
 
 // ToSkillSlug converts a skill name to a URL-safe slug (matches the
 // skills.sh server-side toSkillSlug()).
 func ToSkillSlug(name string) string {
-	s := strings.ToLower(name)
-	s = wsUnderscoreRe.ReplaceAllString(s, "-")
-	s = nonSlugRe.ReplaceAllString(s, "")
-	s = multiDashRe.ReplaceAllString(s, "-")
-	return strings.Trim(s, "-")
+	if name == "" {
+		return ""
+	}
+	allASCII := true
+	clean := name[0] != '-' && name[len(name)-1] != '-'
+	prevDash := false
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		if c >= 0x80 {
+			allASCII = false
+			clean = false
+			break
+		}
+		if clean {
+			if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+				prevDash = false
+			} else if c == '-' && !prevDash {
+				prevDash = true
+			} else {
+				clean = false
+			}
+		}
+	}
+	if clean {
+		return name
+	}
+	src := name
+	if !allASCII {
+		src = strings.ToLower(name)
+	}
+	var stack [128]byte
+	var buf []byte
+	if len(src) <= len(stack) {
+		buf = stack[:0]
+	} else {
+		buf = make([]byte, 0, len(src))
+	}
+	inDash := false
+	for i := 0; i < len(src); i++ {
+		c := src[i]
+		if allASCII && c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') {
+			buf = append(buf, c)
+			inDash = false
+		} else if c == '-' || c == '_' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' {
+			if !inDash {
+				buf = append(buf, '-')
+				inDash = true
+			}
+		}
+		// Other characters are dropped (matching nonSlugRe = [^a-z0-9-]).
+	}
+	start := 0
+	for start < len(buf) && buf[start] == '-' {
+		start++
+	}
+	end := len(buf)
+	for end > start && buf[end-1] == '-' {
+		end--
+	}
+	return string(buf[start:end])
 }
 
 // ===========================================================================
@@ -273,8 +368,34 @@ func readZipCentralDirectory(b zipBuf, end int64) (zipCentralDir, error) {
 
 // normalizeZipPath mirrors upstream normalizeArchivePath ("" + ok=false = unsafe).
 func normalizeZipPath(raw string) (string, bool) {
-	if raw == "" || strings.ContainsRune(raw, 0) {
+	if raw == "" || strings.IndexByte(raw, 0) >= 0 {
 		return "", false
+	}
+	// Zero-alloc fast path for already-normalized POSIX archive paths.
+	if raw[0] != '/' && !(len(raw) >= 2 && fpIsASCIILetter(raw[0]) && raw[1] == ':') && strings.IndexByte(raw, '\\') < 0 {
+		clean := true
+		prevSlash := true
+		for i := 0; i < len(raw); i++ {
+			c := raw[i]
+			if c == '/' {
+				if prevSlash {
+					clean = false
+					break
+				}
+				prevSlash = true
+				continue
+			}
+			if prevSlash && c == '.' {
+				if i+1 == len(raw) || raw[i+1] == '/' || (raw[i+1] == '.' && (i+2 == len(raw) || raw[i+2] == '/')) {
+					clean = false
+					break
+				}
+			}
+			prevSlash = false
+		}
+		if clean {
+			return raw, true
+		}
 	}
 	p := strings.ReplaceAll(raw, `\`, "/")
 	if strings.HasPrefix(p, "/") || (len(p) >= 2 && fpIsASCIILetter(p[0]) && p[1] == ':') {
@@ -430,8 +551,11 @@ func ReadZipArchive(data []byte, maxExtractedBytes int64, maxEntries int) (map[s
 		return nil, fpArchiveInvalid("Invalid zip archive: central directory overlaps archive trailer")
 	}
 
-	files := map[string][]byte{}
+	files := make(map[string][]byte, cd.entries)
 	var extracted int64
+	var flateReader io.ReadCloser
+	var compReader bytes.Reader
+	var extraByte [1]byte
 	off := cd.offset
 	for i := int64(0); i < cd.entries; i++ {
 		if err := b.ensure(off, 46, "central directory entry"); err != nil {
@@ -521,26 +645,44 @@ func ReadZipArchive(data []byte, maxExtractedBytes int64, maxEntries int) (map[s
 		var contents []byte
 		switch method {
 		case 0:
-			contents = compressed
+			if int64(len(compressed)) != uncomp {
+				return nil, fpArchiveInvalid("Zip entry size mismatch")
+			}
+			if crc32.ChecksumIEEE(compressed) != expectedCRC {
+				return nil, fpArchiveInvalid("Zip entry checksum mismatch")
+			}
+			contents = make([]byte, len(compressed))
+			copy(contents, compressed)
 		case 8:
-			fr := flate.NewReader(bytes.NewReader(compressed))
-			contents, err = io.ReadAll(io.LimitReader(fr, uncomp+1))
-			_ = fr.Close()
-			if err != nil {
+			compReader.Reset(compressed)
+			if flateReader == nil {
+				flateReader = flate.NewReader(&compReader)
+			} else if err := flateReader.(flate.Resetter).Reset(&compReader, nil); err != nil {
 				return nil, fpArchiveInvalid("Invalid zip archive: " + err.Error())
+			}
+			contents = make([]byte, uncomp)
+			n, rerr := io.ReadFull(flateReader, contents)
+			if rerr == io.ErrUnexpectedEOF || (rerr == io.EOF && int64(n) != uncomp) {
+				return nil, fpArchiveInvalid("Zip entry size mismatch")
+			}
+			if rerr != nil && rerr != io.EOF {
+				return nil, fpArchiveInvalid("Invalid zip archive: " + rerr.Error())
+			}
+			if nExtra, eerr := flateReader.Read(extraByte[:]); nExtra > 0 {
+				return nil, fpArchiveInvalid("Zip entry size mismatch")
+			} else if eerr != nil && eerr != io.EOF {
+				return nil, fpArchiveInvalid("Invalid zip archive: " + eerr.Error())
+			}
+			if crc32.ChecksumIEEE(contents) != expectedCRC {
+				return nil, fpArchiveInvalid("Zip entry checksum mismatch")
 			}
 		default:
 			return nil, Diagnosticf(CodeArchiveUnsupportedCompression, "Unsupported zip compression method: %d", method)
 		}
-		if int64(len(contents)) != uncomp {
-			return nil, fpArchiveInvalid("Zip entry size mismatch")
-		}
-		if crc32.ChecksumIEEE(contents) != expectedCRC {
-			return nil, fpArchiveInvalid("Zip entry checksum mismatch")
-		}
-		out := make([]byte, len(contents))
-		copy(out, contents)
-		files[fileName] = out
+		files[fileName] = contents
+	}
+	if flateReader != nil {
+		_ = flateReader.Close()
 	}
 	if off != cd.offset+cd.size {
 		return nil, fpArchiveInvalid("Invalid zip central directory size")
@@ -1108,18 +1250,19 @@ func fpHasSkillMd(dir string) bool {
 	if err != nil {
 		return false
 	}
-	if lst.Mode()&os.ModeSymlink != 0 {
-		realFile, err1 := filepath.EvalSymlinks(p)
-		realDir, err2 := filepath.EvalSymlinks(dir)
-		if err1 != nil || err2 != nil {
-			return false
-		}
-		realFile, realDir = filepath.Clean(realFile), filepath.Clean(realDir)
-		if !strings.HasPrefix(realFile, realDir+string(filepath.Separator)) {
-			return false
-		}
+	if lst.Mode()&os.ModeSymlink == 0 {
+		return lst.Mode().IsRegular()
 	}
-	st, err := os.Stat(p)
+	realFile, err1 := filepath.EvalSymlinks(p)
+	realDir, err2 := filepath.EvalSymlinks(dir)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	realFile, realDir = filepath.Clean(realFile), filepath.Clean(realDir)
+	if !strings.HasPrefix(realFile, realDir+string(filepath.Separator)) {
+		return false
+	}
+	st, err := os.Stat(realFile)
 	return err == nil && st.Mode().IsRegular()
 }
 
@@ -1213,32 +1356,139 @@ func DiscoverSkills(basePath, subpath string, opts DiscoverSkillsOptions) ([]Ski
 		}
 		return locked[fpNormalizeSkillName(s.Name)] || locked[fpNormalizeSkillName(filepath.Base(s.Path))]
 	}
-	// Canonical key for a SKILL.md path so symlinked aliases (e.g. .claude -> .agents)
-	// collapse to one discovery entry instead of appearing as ambiguous duplicates (#2671).
-	canonicalSkillMdPath := func(skillMdPath string) string {
-		if real, err := filepath.EvalSymlinks(skillMdPath); err == nil {
-			return real
-		}
-		return skillMdPath
+	type discoveredCandidate struct {
+		dir       string
+		mdPath    string
+		isSymlink bool
+		dedupeKey string
 	}
-	parseAt := func(dir string) *Skill {
-		md, _ := filepath.Abs(filepath.Join(dir, "SKILL.md"))
-		dedupeKey := canonicalSkillMdPath(md)
-		if parsedPaths[dedupeKey] {
-			return nil
+	collectCandidate := func(dir, realDir string) (discoveredCandidate, bool) {
+		p := filepath.Join(dir, "SKILL.md")
+		lst, err := os.Lstat(p)
+		if err != nil {
+			return discoveredCandidate{}, false
 		}
-		parsedPaths[dedupeKey] = true
-		return parseSkillMdWithWarning(filepath.Join(dir, "SKILL.md"), opts.IncludeInternal)
+		if lst.Mode()&os.ModeSymlink == 0 {
+			if !lst.Mode().IsRegular() {
+				return discoveredCandidate{}, false
+			}
+			key := filepath.Join(realDir, "SKILL.md")
+			if parsedPaths[key] {
+				return discoveredCandidate{}, true
+			}
+			parsedPaths[key] = true
+			return discoveredCandidate{dir: dir, mdPath: p, dedupeKey: key}, true
+		}
+		realFile, err1 := filepath.EvalSymlinks(p)
+		if err1 != nil {
+			return discoveredCandidate{}, false
+		}
+		rd := realDir
+		if r, err2 := filepath.EvalSymlinks(dir); err2 == nil {
+			rd = r
+		}
+		realFile, rd = filepath.Clean(realFile), filepath.Clean(rd)
+		if !strings.HasPrefix(realFile, rd+string(filepath.Separator)) {
+			return discoveredCandidate{}, false
+		}
+		st, err := os.Stat(realFile)
+		if err != nil || !st.Mode().IsRegular() {
+			return discoveredCandidate{}, false
+		}
+		if parsedPaths[realFile] {
+			return discoveredCandidate{}, true
+		}
+		parsedPaths[realFile] = true
+		return discoveredCandidate{dir: dir, mdPath: p, isSymlink: true, dedupeKey: realFile}, true
 	}
 
-	if fpHasSkillMd(searchPath) {
-		if s := parseAt(searchPath); s != nil && !isInstalledProjectSkill(s) {
+	resolveRealDir := func(dir string) string {
+		if rd, err := filepath.EvalSymlinks(dir); err == nil {
+			if !filepath.IsAbs(rd) {
+				if abs, aerr := filepath.Abs(rd); aerr == nil {
+					return abs
+				}
+			}
+			return filepath.Clean(rd)
+		}
+		abs, _ := filepath.Abs(dir)
+		return filepath.Clean(abs)
+	}
+
+	parseCandidates := func(cands []discoveredCandidate) {
+		if len(cands) == 0 {
+			return
+		}
+		type parseOut struct {
+			skill *Skill
+			err   error
+		}
+		outs := make([]parseOut, len(cands))
+		runOne := func(i int) {
+			c := cands[i]
+			if !c.isSymlink {
+				// Confinement already verified above via os.Lstat (non-symlink regular file).
+				rawBytes, err := os.ReadFile(c.mdPath)
+				if err != nil {
+					outs[i].err = fmt.Errorf("failed to read file: %w", err)
+					return
+				}
+				raw := string(rawBytes)
+				data, _, err := ParseFrontmatter(raw)
+				if err != nil {
+					outs[i].err = fmt.Errorf("YAML parse error: %w", err)
+					return
+				}
+				name, desc, err := ValidateSkillMetadata(data)
+				if err != nil {
+					outs[i].err = err
+					return
+				}
+				var metadata map[string]interface{}
+				if m, ok := data["metadata"].(map[string]interface{}); ok {
+					metadata = m
+				}
+				if IsInternalSkill(metadata) && !opts.IncludeInternal && !ShouldInstallInternalSkills() {
+					return
+				}
+				outs[i].skill = &Skill{
+					Name:        name,
+					Description: desc,
+					Path:        c.dir,
+					RawContent:  raw,
+					Metadata:    metadata,
+				}
+				return
+			}
+			outs[i].skill, outs[i].err = ParseSkillMd(c.mdPath, opts.IncludeInternal)
+		}
+		if len(cands) > 4 {
+			fpMapConcurrent(len(cands), localIOConcurrency(len(cands)), runOne)
+		} else {
+			for i := range cands {
+				runOne(i)
+			}
+		}
+		for i, o := range outs {
+			if o.err != nil {
+				fpWarnSkippedSkill(cands[i].mdPath, o.err.Error())
+				continue
+			}
+			s := o.skill
+			if s == nil || (!opts.IncludeDuplicateNames && seen[s.Name]) || isInstalledProjectSkill(s) {
+				continue
+			}
 			enhance(s)
 			skills = append(skills, *s)
 			seen[s.Name] = true
-			if !opts.FullDepth {
-				return skills, nil
-			}
+		}
+	}
+
+	realSearchPath := resolveRealDir(searchPath)
+	if c, has := collectCandidate(searchPath, realSearchPath); has && c.mdPath != "" {
+		parseCandidates([]discoveredCandidate{c})
+		if len(skills) > 0 && !opts.FullDepth {
+			return skills, nil
 		}
 	}
 
@@ -1259,24 +1509,9 @@ func DiscoverSkills(basePath, subpath string, opts DiscoverSkillsOptions) ([]Ski
 	}
 	priority = append(priority, GetPluginSkillPaths(searchPath)...)
 
-	tryAdd := func(dir string) bool {
-		if !fpHasSkillMd(dir) {
-			return false
-		}
-		s := parseAt(dir)
-		if s == nil || (!opts.IncludeDuplicateNames && seen[s.Name]) {
-			return true
-		}
-		if isInstalledProjectSkill(s) {
-			return true
-		}
-		enhance(s)
-		skills = append(skills, *s)
-		seen[s.Name] = true
-		return true
-	}
-	var walk func(dir string, maxDepth, depth int)
-	walk = func(dir string, maxDepth, depth int) {
+	var cands []discoveredCandidate
+	var walk func(dir, realDir string, maxDepth, depth int)
+	walk = func(dir, realDir string, maxDepth, depth int) {
 		entries, err := os.ReadDir(dir)
 		if err != nil {
 			return
@@ -1286,30 +1521,67 @@ func DiscoverSkills(basePath, subpath string, opts DiscoverSkillsOptions) ([]Ski
 				continue
 			}
 			child := filepath.Join(dir, e.Name())
-			found := tryAdd(child)
-			if found || depth >= maxDepth || fpSkipDirs[e.Name()] {
+			childReal := filepath.Join(realDir, e.Name())
+			c, found := collectCandidate(child, childReal)
+			if found {
+				if c.mdPath != "" {
+					cands = append(cands, c)
+				}
 				continue
 			}
-			walk(child, maxDepth, depth+1)
+			if depth >= maxDepth || fpSkipDirs[e.Name()] {
+				continue
+			}
+			walk(child, childReal, maxDepth, depth+1)
 		}
 	}
+	var searchRootEntries map[string]bool
+	if entries, err := os.ReadDir(searchPath); err == nil {
+		searchRootEntries = make(map[string]bool, len(entries))
+		for _, e := range entries {
+			searchRootEntries[strings.ToLower(e.Name())] = true
+		}
+	}
+	searchPrefix := strings.TrimSuffix(searchPath, string(filepath.Separator)) + string(filepath.Separator)
+	seenPriority := make(map[string]bool, len(priority))
 	for _, d := range priority {
+		if seenPriority[d] {
+			continue
+		}
+		seenPriority[d] = true
 		depth := 1
 		if deep[d] {
 			depth = DefaultSkillContainerDepth
 		}
-		walk(d, depth, 1)
-	}
-
-	if len(skills) == 0 || opts.FullDepth {
-		for _, dir := range fpFindSkillDirsRecursive(searchPath, 0, 5) {
-			s := parseAt(dir)
-			if s != nil && (opts.IncludeDuplicateNames || !seen[s.Name]) && !isInstalledProjectSkill(s) {
-				enhance(s)
-				skills = append(skills, *s)
-				seen[s.Name] = true
+		if d == searchPath {
+			walk(d, realSearchPath, depth, 1)
+			continue
+		}
+		if searchRootEntries != nil && strings.HasPrefix(d, searchPrefix) {
+			rel := d[len(searchPrefix):]
+			topSeg := rel
+			if idx := strings.IndexByte(rel, filepath.Separator); idx >= 0 {
+				topSeg = rel[:idx]
+			}
+			if topSeg != "" && topSeg != "." && topSeg != ".." && !searchRootEntries[strings.ToLower(topSeg)] {
+				continue
 			}
 		}
+		if _, err := os.Stat(d); err != nil {
+			continue
+		}
+		walk(d, resolveRealDir(d), depth, 1)
+	}
+	parseCandidates(cands)
+
+	if len(skills) == 0 || opts.FullDepth {
+		var recCands []discoveredCandidate
+		for _, dir := range fpFindSkillDirsRecursive(searchPath, 0, 5) {
+			if c, has := collectCandidate(dir, resolveRealDir(dir)); has && c.mdPath != "" {
+				recCands = append(recCands, c)
+			}
+		}
+		parseCandidates(recCands)
 	}
 	return skills, nil
 }
@@ -1325,29 +1597,35 @@ func GetSkillDisplayName(s Skill) string {
 // filterSkillIndexes returns indexes of skills matching inputNames (exact
 // case-insensitive first, then slug-normalized fallback, #2508), in source order.
 func filterSkillIndexes(names []string, inputNames []string) []int {
-	selected := map[int]bool{}
+	if len(names) == 0 || len(inputNames) == 0 {
+		return nil
+	}
+	selected := make([]bool, len(names))
+	var normIndex map[string][]int
 	for _, input := range inputNames {
-		var matches []int
+		matched := false
 		for i, n := range names {
-			if strings.ToLower(n) == strings.ToLower(input) {
-				matches = append(matches, i)
+			if strings.EqualFold(n, input) {
+				selected[i] = true
+				matched = true
 			}
 		}
-		if len(matches) == 0 {
-			ni := fpNormalizeSkillName(input)
-			for i, n := range names {
-				if fpNormalizeSkillName(n) == ni {
-					matches = append(matches, i)
+		if !matched {
+			if normIndex == nil {
+				normIndex = make(map[string][]int, len(names))
+				for i, n := range names {
+					kn := fpNormalizeSkillName(n)
+					normIndex[kn] = append(normIndex[kn], i)
 				}
 			}
-		}
-		for _, i := range matches {
-			selected[i] = true
+			for _, i := range normIndex[fpNormalizeSkillName(input)] {
+				selected[i] = true
+			}
 		}
 	}
 	var out []int
-	for i := range names {
-		if selected[i] {
+	for i, ok := range selected {
+		if ok {
 			out = append(out, i)
 		}
 	}

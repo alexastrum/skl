@@ -13,11 +13,11 @@ import (
 	"math"
 	"os"
 	"path/filepath"
-	"reflect"
 	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -127,6 +127,14 @@ const (
 // HTML or U+2028/U+2029 escaping, ECMAScript number formatting, and integer-like object keys
 // first. Struct fields keep their declaration order; Go map keys are sorted.
 func marshalPrettyJSON(v interface{}, trailingNewline bool) ([]byte, error) {
+	switch lock := v.(type) {
+	case LocalSkillLockFile:
+		return marshalPrettyLocalLock(lock, trailingNewline), nil
+	case *LocalSkillLockFile:
+		if lock != nil {
+			return marshalPrettyLocalLock(*lock, trailingNewline), nil
+		}
+	}
 	compact, err := json.Marshal(v)
 	if err != nil {
 		return nil, err
@@ -136,11 +144,154 @@ func marshalPrettyJSON(v interface{}, trailingNewline bool) ([]byte, error) {
 		return nil, err
 	}
 	var buf bytes.Buffer
-	writeJSONStringify(&buf, parsed, "")
+	buf.Grow(len(compact) + len(compact)/2)
+	writeJSONStringifyDepth(&buf, parsed, 0)
 	if trailingNewline {
 		buf.WriteByte('\n')
 	}
 	return buf.Bytes(), nil
+}
+
+func appendJSQuotedString(dst []byte, s string) []byte {
+	const hexDigits = "0123456789abcdef"
+	dst = append(dst, '"')
+	start := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			if b >= 0x20 && b != '"' && b != '\\' {
+				i++
+				continue
+			}
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			switch b {
+			case '"':
+				dst = append(dst, '\\', '"')
+			case '\\':
+				dst = append(dst, '\\', '\\')
+			case '\b':
+				dst = append(dst, '\\', 'b')
+			case '\f':
+				dst = append(dst, '\\', 'f')
+			case '\n':
+				dst = append(dst, '\\', 'n')
+			case '\r':
+				dst = append(dst, '\\', 'r')
+			case '\t':
+				dst = append(dst, '\\', 't')
+			default:
+				dst = append(dst, '\\', 'u', '0', '0', hexDigits[b>>4], hexDigits[b&0xF])
+			}
+			i++
+			start = i
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			if start < i {
+				dst = append(dst, s[start:i]...)
+			}
+			dst = utf8.AppendRune(dst, utf8.RuneError)
+			i++
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		dst = append(dst, s[start:]...)
+	}
+	return append(dst, '"')
+}
+
+func appendJSONStringField(dst []byte, first *bool, prefix, val string) []byte {
+	if !*first {
+		dst = append(dst, ',', '\n')
+	}
+	*first = false
+	dst = append(dst, prefix...)
+	return appendJSQuotedString(dst, val)
+}
+
+func marshalPrettyLocalLock(lock LocalSkillLockFile, trailingNewline bool) []byte {
+	out := make([]byte, 0, 64+len(lock.Skills)*340)
+	out = append(out, "{\n  \"version\": "...)
+	out = strconv.AppendInt(out, int64(lock.Version), 10)
+	out = append(out, ",\n  \"skills\": "...)
+	switch {
+	case lock.Skills == nil:
+		out = append(out, "null"...)
+	case len(lock.Skills) == 0:
+		out = append(out, "{}"...)
+	default:
+		keys := make([]string, 0, len(lock.Skills))
+		for k := range lock.Skills {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		keys = jsOrderKeys(keys)
+		out = append(out, "{\n"...)
+		for i, k := range keys {
+			if i > 0 {
+				out = append(out, ',', '\n')
+			}
+			out = append(out, "    "...)
+			out = appendJSQuotedString(out, k)
+			out = append(out, ": {\n"...)
+			e := lock.Skills[k]
+			first := true
+			out = appendJSONStringField(out, &first, "      \"source\": ", e.Source)
+			if e.SourceUrl != "" {
+				out = appendJSONStringField(out, &first, "      \"sourceUrl\": ", e.SourceUrl)
+			}
+			if e.Ref != "" {
+				out = appendJSONStringField(out, &first, "      \"ref\": ", e.Ref)
+			}
+			if e.Commit != "" {
+				out = appendJSONStringField(out, &first, "      \"commit\": ", e.Commit)
+			}
+			out = appendJSONStringField(out, &first, "      \"sourceType\": ", e.SourceType)
+			if e.SkillPath != "" {
+				out = appendJSONStringField(out, &first, "      \"skillPath\": ", e.SkillPath)
+			}
+			if e.Version != "" {
+				out = appendJSONStringField(out, &first, "      \"version\": ", e.Version)
+			}
+			if e.Via != "" {
+				out = appendJSONStringField(out, &first, "      \"via\": ", e.Via)
+			}
+			out = appendJSONStringField(out, &first, "      \"computedHash\": ", e.ComputedHash)
+			if e.SkillName != "" {
+				out = appendJSONStringField(out, &first, "      \"skillName\": ", e.SkillName)
+			}
+			if len(e.Subagents) > 0 {
+				out = append(out, ",\n      \"subagents\": [\n"...)
+				for si, sa := range e.Subagents {
+					if si > 0 {
+						out = append(out, ',', '\n')
+					}
+					out = append(out, "        "...)
+					out = appendJSQuotedString(out, sa)
+				}
+				out = append(out, "\n      ]"...)
+			}
+			if e.WellKnownDigest != "" {
+				out = appendJSONStringField(out, &first, "      \"wellKnownDigest\": ", e.WellKnownDigest)
+			}
+			if e.InstallMode != "" {
+				out = appendJSONStringField(out, &first, "      \"installMode\": ", e.InstallMode)
+			}
+			out = append(out, "\n    }"...)
+		}
+		out = append(out, "\n  }"...)
+	}
+	out = append(out, "\n}"...)
+	if trailingNewline {
+		out = append(out, '\n')
+	}
+	return out
 }
 
 // GetSkillLockPath returns the path to the global skill lock file.
@@ -214,12 +365,14 @@ func readGlobalLockPath(path string) (SkillLockFile, error) {
 	if verFloat < float64(GlobalLockVer) {
 		return createEmptyGlobalLock(), nil
 	}
-	var lock SkillLockFile
-	if err := json.Unmarshal(data, &lock); err != nil {
-		return SkillLockFile{}, ErrInvalidGlobalLockFile(path, err.Error())
-	}
-	if lock.Skills == nil {
-		lock.Skills = make(map[string]SkillLockEntry)
+	lock, ok := decodeGlobalLockFromOrdered(top)
+	if !ok {
+		if err := json.Unmarshal(data, &lock); err != nil {
+			return SkillLockFile{}, ErrInvalidGlobalLockFile(path, err.Error())
+		}
+		if lock.Skills == nil {
+			lock.Skills = make(map[string]SkillLockEntry)
+		}
 	}
 	typed := make(map[string]SkillLockEntry, len(lock.Skills))
 	for k, v := range lock.Skills {
@@ -227,6 +380,215 @@ func readGlobalLockPath(path string) (SkillLockFile, error) {
 	}
 	lock.orig = &globalLockOrig{top: top, skills: typed}
 	return lock, nil
+}
+
+func decodeGlobalLockFromOrdered(top *jsonObject) (SkillLockFile, bool) {
+	var lock SkillLockFile
+	for _, k := range top.keys {
+		v := top.vals[k]
+		switch k {
+		case "version":
+			num, ok := v.(json.Number)
+			if !ok {
+				return SkillLockFile{}, false
+			}
+			iv, err := strconv.Atoi(string(num))
+			if err != nil {
+				return SkillLockFile{}, false
+			}
+			lock.Version = iv
+		case "skills":
+			if v == nil {
+				lock.Skills = make(map[string]SkillLockEntry)
+				continue
+			}
+			so, ok := v.(*jsonObject)
+			if !ok {
+				return SkillLockFile{}, false
+			}
+			skills := make(map[string]SkillLockEntry, len(so.keys))
+			for _, sk := range so.keys {
+				sv := so.vals[sk]
+				if sv == nil {
+					skills[sk] = SkillLockEntry{}
+					continue
+				}
+				eo, ok := sv.(*jsonObject)
+				if !ok {
+					return SkillLockFile{}, false
+				}
+				entry, ok := decodeSkillLockEntryOrdered(eo)
+				if !ok {
+					return SkillLockFile{}, false
+				}
+				skills[sk] = entry
+			}
+			lock.Skills = skills
+		case "dismissed":
+			if v == nil {
+				continue
+			}
+			do, ok := v.(*jsonObject)
+			if !ok {
+				return SkillLockFile{}, false
+			}
+			d := &DismissedPrompts{}
+			for _, dk := range do.keys {
+				dv := do.vals[dk]
+				if dk == "findSkillsPrompt" {
+					if dv == nil {
+						continue
+					}
+					b, ok := dv.(bool)
+					if !ok {
+						return SkillLockFile{}, false
+					}
+					d.FindSkillsPrompt = b
+				} else if strings.EqualFold(dk, "findSkillsPrompt") {
+					return SkillLockFile{}, false
+				}
+			}
+			lock.Dismissed = d
+		case "lastSelectedAgents":
+			if v == nil {
+				continue
+			}
+			arr, ok := v.([]interface{})
+			if !ok {
+				return SkillLockFile{}, false
+			}
+			agents := make([]string, len(arr))
+			for i, item := range arr {
+				if item == nil {
+					continue
+				}
+				s, ok := item.(string)
+				if !ok {
+					return SkillLockFile{}, false
+				}
+				agents[i] = s
+			}
+			lock.LastSelectedAgents = agents
+		default:
+			if strings.EqualFold(k, "version") || strings.EqualFold(k, "skills") ||
+				strings.EqualFold(k, "dismissed") || strings.EqualFold(k, "lastSelectedAgents") {
+				return SkillLockFile{}, false
+			}
+		}
+	}
+	if lock.Skills == nil {
+		lock.Skills = make(map[string]SkillLockEntry)
+	}
+	return lock, true
+}
+
+func decodeSkillLockEntryOrdered(eo *jsonObject) (SkillLockEntry, bool) {
+	var e SkillLockEntry
+	for _, k := range eo.keys {
+		v := eo.vals[k]
+		var dst *string
+		switch k {
+		case "source":
+			dst = &e.Source
+		case "sourceType":
+			dst = &e.SourceType
+		case "sourceUrl":
+			dst = &e.SourceUrl
+		case "ref":
+			dst = &e.Ref
+		case "commit":
+			dst = &e.Commit
+		case "skillPath":
+			dst = &e.SkillPath
+		case "skillName":
+			dst = &e.SkillName
+		case "skillFolderHash":
+			dst = &e.SkillFolderHash
+		case "pluginName":
+			dst = &e.PluginName
+		case "sourceBaseUrl":
+			dst = &e.SourceBaseUrl
+		case "wellKnownDigest":
+			dst = &e.WellKnownDigest
+		case "installMode":
+			dst = &e.InstallMode
+		case "installedAt":
+			dst = &e.InstalledAt
+		case "updatedAt":
+			dst = &e.UpdatedAt
+		default:
+			// Defer case-folded matches of known keys to encoding/json.
+			if isSkillLockEntryFieldFold(k) {
+				return SkillLockEntry{}, false
+			}
+			continue
+		}
+		if v == nil {
+			continue
+		}
+		s, ok := v.(string)
+		if !ok {
+			return SkillLockEntry{}, false
+		}
+		*dst = s
+	}
+	return e, true
+}
+
+func isSkillLockEntryFieldFold(k string) bool {
+	switch len(k) {
+	case 3:
+		return strings.EqualFold(k, "ref")
+	case 6:
+		return strings.EqualFold(k, "source") || strings.EqualFold(k, "commit")
+	case 9:
+		return strings.EqualFold(k, "sourceUrl") || strings.EqualFold(k, "skillPath") ||
+			strings.EqualFold(k, "skillName") || strings.EqualFold(k, "updatedAt")
+	case 10:
+		return strings.EqualFold(k, "sourceType") || strings.EqualFold(k, "pluginName")
+	case 11:
+		return strings.EqualFold(k, "installMode") || strings.EqualFold(k, "installedAt")
+	case 13:
+		return strings.EqualFold(k, "sourceBaseUrl")
+	case 15:
+		return strings.EqualFold(k, "skillFolderHash") || strings.EqualFold(k, "wellKnownDigest")
+	}
+	return false
+}
+
+func skillLockEntryToJSONObject(e SkillLockEntry) *jsonObject {
+	o := newJSONObjectWithCap(14)
+	o.set("source", e.Source)
+	o.set("sourceType", e.SourceType)
+	o.set("sourceUrl", e.SourceUrl)
+	if e.Ref != "" {
+		o.set("ref", e.Ref)
+	}
+	if e.Commit != "" {
+		o.set("commit", e.Commit)
+	}
+	if e.SkillPath != "" {
+		o.set("skillPath", e.SkillPath)
+	}
+	if e.SkillName != "" {
+		o.set("skillName", e.SkillName)
+	}
+	o.set("skillFolderHash", e.SkillFolderHash)
+	if e.PluginName != "" {
+		o.set("pluginName", e.PluginName)
+	}
+	if e.SourceBaseUrl != "" {
+		o.set("sourceBaseUrl", e.SourceBaseUrl)
+	}
+	if e.WellKnownDigest != "" {
+		o.set("wellKnownDigest", e.WellKnownDigest)
+	}
+	if e.InstallMode != "" {
+		o.set("installMode", e.InstallMode)
+	}
+	o.set("installedAt", e.InstalledAt)
+	o.set("updatedAt", e.UpdatedAt)
+	return o
 }
 
 func createEmptyGlobalLock() SkillLockFile {
@@ -278,23 +640,19 @@ func globalLockJSON(lock SkillLockFile) (*jsonObject, error) {
 		"version": json.Number(strconv.Itoa(lock.Version)),
 	}
 
-	skills := newJSONObject()
+	skills := newJSONObjectWithCap(len(lock.Skills))
 	origSkills := lock.origSkillsObject()
 	for _, name := range lock.orderedSkillNames() {
 		entry := lock.Skills[name]
 		if origSkills != nil {
-			if prev, ok := lock.orig.skills[name]; ok && reflect.DeepEqual(prev, entry) {
+			if prev, ok := lock.orig.skills[name]; ok && prev == entry {
 				if raw, ok := origSkills.get(name); ok {
 					skills.set(name, raw)
 					continue
 				}
 			}
 		}
-		v, err := toOrderedJSON(entry)
-		if err != nil {
-			return nil, err
-		}
-		skills.set(name, v)
+		skills.set(name, skillLockEntryToJSONObject(entry))
 	}
 	known["skills"] = skills
 
@@ -320,11 +678,11 @@ func globalLockJSON(lock SkillLockFile) (*jsonObject, error) {
 		known["dismissed"] = dismissed
 	}
 	if lock.LastSelectedAgents != nil {
-		v, err := toOrderedJSON(lock.LastSelectedAgents)
-		if err != nil {
-			return nil, err
+		arr := make([]interface{}, len(lock.LastSelectedAgents))
+		for i, a := range lock.LastSelectedAgents {
+			arr[i] = a
 		}
-		known["lastSelectedAgents"] = v
+		known["lastSelectedAgents"] = arr
 	}
 
 	out := newJSONObject()
@@ -365,7 +723,8 @@ func WriteSkillLock(lock SkillLockFile) error {
 		return err
 	}
 	var buf bytes.Buffer
-	writeJSONStringify(&buf, doc, "")
+	buf.Grow(128 + len(lock.Skills)*380)
+	writeJSONStringifyDepth(&buf, doc, 0)
 	target := path
 	if real, err := filepath.EvalSymlinks(path); err == nil {
 		target = real
@@ -376,38 +735,67 @@ func WriteSkillLock(lock SkillLockFile) error {
 	return nil
 }
 
-// AddSkillToLock adds or updates a skill in the global lock file.
-func AddSkillToLock(skillName string, entry SkillLockEntry) error {
+type globalLockMutation struct {
+	name  string
+	entry SkillLockEntry
+}
+
+func addSkillsToLock(items []globalLockMutation) error {
+	if len(items) == 0 {
+		return nil
+	}
 	lock, err := ReadSkillLock()
 	if err != nil {
 		return err
 	}
 	now := time.Now().UTC().Format(lockTimestampFormat)
-	existing, ok := lock.Skills[skillName]
-	if ok && existing.InstalledAt != "" {
-		entry.InstalledAt = existing.InstalledAt
-	} else if entry.InstalledAt == "" {
-		entry.InstalledAt = now
+	for _, it := range items {
+		entry := it.entry
+		existing, ok := lock.Skills[it.name]
+		if ok && existing.InstalledAt != "" {
+			entry.InstalledAt = existing.InstalledAt
+		} else if entry.InstalledAt == "" {
+			entry.InstalledAt = now
+		}
+		entry.UpdatedAt = now
+		lock.Skills[it.name] = entry
 	}
-	entry.UpdatedAt = now
-	lock.Skills[skillName] = entry
 	return WriteSkillLock(lock)
+}
+
+// AddSkillToLock adds or updates a skill in the global lock file.
+func AddSkillToLock(skillName string, entry SkillLockEntry) error {
+	return addSkillsToLock([]globalLockMutation{{name: skillName, entry: entry}})
+}
+
+func removeSkillsFromLock(skillNames []string) (int, error) {
+	if len(skillNames) == 0 {
+		return 0, nil
+	}
+	lock, err := ReadSkillLock()
+	if err != nil {
+		return 0, err
+	}
+	removed := 0
+	for _, name := range skillNames {
+		if _, ok := lock.Skills[name]; ok {
+			delete(lock.Skills, name)
+			removed++
+		}
+	}
+	if removed == 0 {
+		return 0, nil
+	}
+	if err := WriteSkillLock(lock); err != nil {
+		return 0, err
+	}
+	return removed, nil
 }
 
 // RemoveSkillFromLock removes a skill from the global lock file.
 func RemoveSkillFromLock(skillName string) (bool, error) {
-	lock, err := ReadSkillLock()
-	if err != nil {
-		return false, err
-	}
-	if _, ok := lock.Skills[skillName]; !ok {
-		return false, nil
-	}
-	delete(lock.Skills, skillName)
-	if err := WriteSkillLock(lock); err != nil {
-		return false, err
-	}
-	return true, nil
+	n, err := removeSkillsFromLock([]string{skillName})
+	return n > 0, err
 }
 
 // GetSkillFromLock retrieves a single skill entry from the global lock file, or nil if absent.
@@ -523,21 +911,7 @@ func ReadLocalLock(cwd string) (LocalSkillLockFile, error) {
 	return ReadLocalLockWithOptions(cwd, ReadLocalLockOptions{})
 }
 
-// ReadLocalLockWithOptions reads skills-lock.json and optionally persists a v1 -> v2
-// migration back to disk (#2685).
-func ReadLocalLockWithOptions(cwd string, opts ReadLocalLockOptions) (LocalSkillLockFile, error) {
-	if cwd == "" {
-		cwd, _ = os.Getwd()
-	}
-	path := GetLocalLockPath(cwd)
-	data, err := os.ReadFile(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return createEmptyLocalLock(), nil
-		}
-		return LocalSkillLockFile{}, err
-	}
-
+func parseLocalLockSlow(data []byte, path string) (LocalSkillLockFile, error) {
 	var rawShape map[string]json.RawMessage
 	if err := json.Unmarshal(data, &rawShape); err != nil {
 		return LocalSkillLockFile{}, fmt.Errorf("%w: Invalid %s: %v", ErrInvalidLocalLock, path, err)
@@ -564,6 +938,300 @@ func ReadLocalLockWithOptions(cwd string, opts ReadLocalLockOptions) (LocalSkill
 	var lock LocalSkillLockFile
 	if err := json.Unmarshal(data, &lock); err != nil {
 		return LocalSkillLockFile{}, fmt.Errorf("%w: Invalid %s: %v", ErrInvalidLocalLock, path, err)
+	}
+	return lock, nil
+}
+
+func parseLocalLockFast(data []byte) (LocalSkillLockFile, bool) {
+	p := fastJSONParser{src: string(data)}
+	p.skipWS()
+	if p.pos >= len(p.src) || p.src[p.pos] != '{' {
+		return LocalSkillLockFile{}, false
+	}
+	p.pos++
+	p.skipWS()
+	if p.pos < len(p.src) && p.src[p.pos] == '}' {
+		return LocalSkillLockFile{}, false
+	}
+	var (
+		hasVer    bool
+		hasSkills bool
+		version   int
+		skills    map[string]LocalSkillLockEntry
+	)
+	for {
+		p.skipWS()
+		k, ok := p.parseString()
+		if !ok {
+			return LocalSkillLockFile{}, false
+		}
+		p.skipWS()
+		if p.pos >= len(p.src) || p.src[p.pos] != ':' {
+			return LocalSkillLockFile{}, false
+		}
+		p.pos++
+		p.skipWS()
+		switch k {
+		case "version":
+			v, ok := p.parseValue(1)
+			if !ok {
+				return LocalSkillLockFile{}, false
+			}
+			num, ok := v.(json.Number)
+			if !ok {
+				return LocalSkillLockFile{}, false
+			}
+			switch string(num) {
+			case "2":
+				version = 2
+			case "1":
+				version = 1
+			default:
+				return LocalSkillLockFile{}, false
+			}
+			hasVer = true
+		case "skills":
+			if hasSkills || p.pos >= len(p.src) || p.src[p.pos] != '{' {
+				return LocalSkillLockFile{}, false
+			}
+			p.pos++
+			p.skipWS()
+			if skills == nil {
+				est := len(data) / 260
+				if est < 4 {
+					est = 4
+				}
+				skills = make(map[string]LocalSkillLockEntry, est)
+			}
+			if p.pos < len(p.src) && p.src[p.pos] == '}' {
+				p.pos++
+				hasSkills = true
+			} else {
+				for {
+					p.skipWS()
+					sk, ok := p.parseString()
+					if !ok {
+						return LocalSkillLockFile{}, false
+					}
+					p.skipWS()
+					if p.pos >= len(p.src) || p.src[p.pos] != ':' {
+						return LocalSkillLockFile{}, false
+					}
+					p.pos++
+					p.skipWS()
+					if p.pos >= len(p.src) || p.src[p.pos] != '{' {
+						return LocalSkillLockFile{}, false
+					}
+					p.pos++
+					p.skipWS()
+					var e LocalSkillLockEntry
+					if p.pos < len(p.src) && p.src[p.pos] == '}' {
+						p.pos++
+					} else {
+						for {
+							p.skipWS()
+							fk, ok := p.parseString()
+							if !ok {
+								return LocalSkillLockFile{}, false
+							}
+							p.skipWS()
+							if p.pos >= len(p.src) || p.src[p.pos] != ':' {
+								return LocalSkillLockFile{}, false
+							}
+							p.pos++
+							p.skipWS()
+							switch fk {
+							case "source":
+								s, ok := p.parseString()
+								if !ok {
+									return LocalSkillLockFile{}, false
+								}
+								e.Source = s
+							case "sourceUrl":
+								s, ok := p.parseString()
+								if !ok {
+									return LocalSkillLockFile{}, false
+								}
+								e.SourceUrl = s
+							case "ref":
+								s, ok := p.parseString()
+								if !ok {
+									return LocalSkillLockFile{}, false
+								}
+								e.Ref = s
+							case "commit":
+								s, ok := p.parseString()
+								if !ok {
+									return LocalSkillLockFile{}, false
+								}
+								e.Commit = s
+							case "sourceType":
+								s, ok := p.parseString()
+								if !ok {
+									return LocalSkillLockFile{}, false
+								}
+								e.SourceType = s
+							case "skillPath":
+								s, ok := p.parseString()
+								if !ok {
+									return LocalSkillLockFile{}, false
+								}
+								e.SkillPath = s
+							case "version":
+								s, ok := p.parseString()
+								if !ok {
+									return LocalSkillLockFile{}, false
+								}
+								e.Version = s
+							case "via":
+								s, ok := p.parseString()
+								if !ok {
+									return LocalSkillLockFile{}, false
+								}
+								e.Via = s
+							case "computedHash":
+								s, ok := p.parseString()
+								if !ok {
+									return LocalSkillLockFile{}, false
+								}
+								e.ComputedHash = s
+							case "skillName":
+								s, ok := p.parseString()
+								if !ok {
+									return LocalSkillLockFile{}, false
+								}
+								e.SkillName = s
+							case "wellKnownDigest":
+								s, ok := p.parseString()
+								if !ok {
+									return LocalSkillLockFile{}, false
+								}
+								e.WellKnownDigest = s
+							case "installMode":
+								s, ok := p.parseString()
+								if !ok {
+									return LocalSkillLockFile{}, false
+								}
+								e.InstallMode = s
+							case "subagents":
+								if p.pos >= len(p.src) || p.src[p.pos] != '[' {
+									return LocalSkillLockFile{}, false
+								}
+								p.pos++
+								p.skipWS()
+								var subs []string
+								if p.pos < len(p.src) && p.src[p.pos] == ']' {
+									p.pos++
+									subs = []string{}
+								} else {
+									for {
+										p.skipWS()
+										sa, ok := p.parseString()
+										if !ok {
+											return LocalSkillLockFile{}, false
+										}
+										subs = append(subs, sa)
+										p.skipWS()
+										if p.pos >= len(p.src) {
+											return LocalSkillLockFile{}, false
+										}
+										if p.src[p.pos] == ',' {
+											p.pos++
+											continue
+										}
+										if p.src[p.pos] == ']' {
+											p.pos++
+											break
+										}
+										return LocalSkillLockFile{}, false
+									}
+								}
+								e.Subagents = subs
+							default:
+								return LocalSkillLockFile{}, false
+							}
+							p.skipWS()
+							if p.pos >= len(p.src) {
+								return LocalSkillLockFile{}, false
+							}
+							if p.src[p.pos] == ',' {
+								p.pos++
+								continue
+							}
+							if p.src[p.pos] == '}' {
+								p.pos++
+								break
+							}
+							return LocalSkillLockFile{}, false
+						}
+					}
+					skills[sk] = e
+					p.skipWS()
+					if p.pos >= len(p.src) {
+						return LocalSkillLockFile{}, false
+					}
+					if p.src[p.pos] == ',' {
+						p.pos++
+						continue
+					}
+					if p.src[p.pos] == '}' {
+						p.pos++
+						hasSkills = true
+						break
+					}
+					return LocalSkillLockFile{}, false
+				}
+			}
+		default:
+			if strings.EqualFold(k, "version") || strings.EqualFold(k, "skills") {
+				return LocalSkillLockFile{}, false
+			}
+			if _, ok := p.parseValue(1); !ok {
+				return LocalSkillLockFile{}, false
+			}
+		}
+		p.skipWS()
+		if p.pos >= len(p.src) {
+			return LocalSkillLockFile{}, false
+		}
+		if p.src[p.pos] == ',' {
+			p.pos++
+			continue
+		}
+		if p.src[p.pos] == '}' {
+			p.pos++
+			break
+		}
+		return LocalSkillLockFile{}, false
+	}
+	p.skipWS()
+	if p.pos != len(p.src) || !hasVer || !hasSkills {
+		return LocalSkillLockFile{}, false
+	}
+	return LocalSkillLockFile{Version: version, Skills: skills}, true
+}
+
+// ReadLocalLockWithOptions reads skills-lock.json and optionally persists a v1 -> v2
+// migration back to disk (#2685).
+func ReadLocalLockWithOptions(cwd string, opts ReadLocalLockOptions) (LocalSkillLockFile, error) {
+	if cwd == "" {
+		cwd, _ = os.Getwd()
+	}
+	path := GetLocalLockPath(cwd)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return createEmptyLocalLock(), nil
+		}
+		return LocalSkillLockFile{}, err
+	}
+
+	lock, ok := parseLocalLockFast(data)
+	if !ok {
+		lock, err = parseLocalLockSlow(data, path)
+		if err != nil {
+			return LocalSkillLockFile{}, err
+		}
 	}
 
 	if lock.Version != LocalLockVer && lock.Version != legacyLocalLockVer {
@@ -680,6 +1348,13 @@ var (
 )
 
 func lockRandomHex(n int) string {
+	if n <= 16 {
+		var raw [16]byte
+		var out [32]byte
+		_, _ = rand.Read(raw[:n])
+		hex.Encode(out[:n*2], raw[:n])
+		return string(out[:n*2])
+	}
 	b := make([]byte, n)
 	_, _ = rand.Read(b)
 	return hex.EncodeToString(b)
@@ -793,26 +1468,34 @@ func writeFileAtomic(path string, data []byte) error {
 }
 
 func writeLocalLockUnlocked(lock LocalSkillLockFile, cwd, path string) error {
-	normalizedSkills := make(map[string]LocalSkillLockEntry, len(lock.Skills))
-	for k, entry := range lock.Skills {
+	skills := lock.Skills
+	needsNorm := false
+	for _, entry := range lock.Skills {
 		if entry.SourceType == "local" && entry.Source != "" {
-			entry.Source = getPortableLocalSource(entry.Source, cwd)
+			needsNorm = true
+			break
 		}
-		normalizedSkills[k] = entry
+	}
+	if needsNorm {
+		normalizedSkills := make(map[string]LocalSkillLockEntry, len(lock.Skills))
+		for k, entry := range lock.Skills {
+			if entry.SourceType == "local" && entry.Source != "" {
+				entry.Source = getPortableLocalSource(entry.Source, cwd)
+			}
+			normalizedSkills[k] = entry
+		}
+		skills = normalizedSkills
 	}
 
 	outLock := LocalSkillLockFile{
 		Version: lock.Version,
-		Skills:  normalizedSkills,
+		Skills:  skills,
 	}
 	if outLock.Version == 0 {
 		outLock.Version = LocalLockVer
 	}
 
-	data, err := marshalPrettyJSON(outLock, true)
-	if err != nil {
-		return err
-	}
+	data := marshalPrettyLocalLock(outLock, true)
 
 	if err := writeFileAtomic(path, data); err != nil {
 		return fmt.Errorf("write local lock %s: %w", path, err)
@@ -832,8 +1515,15 @@ func WriteLocalLock(lock LocalSkillLockFile, cwd string) error {
 	})
 }
 
-// AddSkillToLocalLock adds or updates a skill in the local project lock file under the lock (#2750).
-func AddSkillToLocalLock(skillName string, entry LocalSkillLockEntry, cwd string) error {
+type localLockMutation struct {
+	name  string
+	entry LocalSkillLockEntry
+}
+
+func addSkillsToLocalLock(items []localLockMutation, cwd string) error {
+	if len(items) == 0 {
+		return nil
+	}
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
@@ -843,34 +1533,55 @@ func AddSkillToLocalLock(skillName string, entry LocalSkillLockEntry, cwd string
 		if err != nil {
 			return err
 		}
-		lock.Skills[skillName] = entry
+		for _, it := range items {
+			lock.Skills[it.name] = it.entry
+		}
 		return writeLocalLockUnlocked(lock, cwd, path)
 	})
 }
 
-// RemoveSkillFromLocalLock removes a skill from the local project lock file under the lock (#2750).
-func RemoveSkillFromLocalLock(skillName string, cwd string) (bool, error) {
+// AddSkillToLocalLock adds or updates a skill in the local project lock file under the lock (#2750).
+func AddSkillToLocalLock(skillName string, entry LocalSkillLockEntry, cwd string) error {
+	return addSkillsToLocalLock([]localLockMutation{{name: skillName, entry: entry}}, cwd)
+}
+
+func removeSkillsFromLocalLock(skillNames []string, cwd string) (int, error) {
+	if len(skillNames) == 0 {
+		return 0, nil
+	}
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
 	path := GetLocalLockPath(cwd)
-	removed := false
+	removed := 0
 	err := withLocalLock(path, func() error {
 		lock, err := ReadLocalLock(cwd)
 		if err != nil {
 			return err
 		}
-		if _, ok := lock.Skills[skillName]; !ok {
+		count := 0
+		for _, name := range skillNames {
+			if _, ok := lock.Skills[name]; ok {
+				delete(lock.Skills, name)
+				count++
+			}
+		}
+		if count == 0 {
 			return nil
 		}
-		delete(lock.Skills, skillName)
 		if err := writeLocalLockUnlocked(lock, cwd, path); err != nil {
 			return err
 		}
-		removed = true
+		removed = count
 		return nil
 	})
 	return removed, err
+}
+
+// RemoveSkillFromLocalLock removes a skill from the local project lock file under the lock (#2750).
+func RemoveSkillFromLocalLock(skillName string, cwd string) (bool, error) {
+	n, err := removeSkillsFromLocalLock([]string{skillName}, cwd)
+	return n > 0, err
 }
 
 // LockChangeReason explains why recording entry for skillName would mutate skills-lock.json,
@@ -951,14 +1662,95 @@ func IsExcludedPath(relPath string) bool {
 	return IsExcluded(parts[len(parts)-1], false)
 }
 
-func normalizeSkillLineEndings(content []byte) []byte {
-	if bytes.IndexByte(content, 0) >= 0 {
-		return content
+var hashReadBufPool = sync.Pool{
+	New: func() interface{} {
+		b := make([]byte, 0, 32*1024)
+		return &b
+	},
+}
+
+func readFileInto(path string, buf []byte) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return buf, err
 	}
-	if !bytes.Contains(content, []byte("\r\n")) {
-		return content
+	defer f.Close()
+	buf = buf[:0]
+	for {
+		if len(buf) == cap(buf) {
+			nextCap := cap(buf) * 2
+			if nextCap < 4096 {
+				nextCap = 4096
+			}
+			grown := make([]byte, len(buf), nextCap)
+			copy(grown, buf)
+			buf = grown
+		}
+		n, rerr := f.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if rerr != nil {
+			if rerr == io.EOF {
+				return buf, nil
+			}
+			return buf, rerr
+		}
 	}
-	return bytes.ReplaceAll(content, []byte("\r\n"), []byte("\n"))
+}
+
+func countCRLFToStrip(content []byte) int {
+	if bytes.IndexByte(content, 0) >= 0 || bytes.IndexByte(content, '\r') < 0 {
+		return 0
+	}
+	count := 0
+	rem := content
+	for {
+		idx := bytes.IndexByte(rem, '\r')
+		if idx < 0 || idx+1 >= len(rem) {
+			break
+		}
+		if rem[idx+1] == '\n' {
+			count++
+			rem = rem[idx+2:]
+		} else {
+			rem = rem[idx+1:]
+		}
+	}
+	return count
+}
+
+func writeFramedSkillFile(w io.Writer, path string, content []byte, hdrBuf []byte) {
+	crlf := countCRLFToStrip(content)
+	normLen := len(content) - crlf
+	hdr := hdrBuf[:0]
+	hdr = append(hdr, path...)
+	hdr = append(hdr, 0)
+	hdr = strconv.AppendInt(hdr, int64(normLen), 10)
+	hdr = append(hdr, 0)
+	_, _ = w.Write(hdr)
+	if crlf == 0 {
+		_, _ = w.Write(content)
+		return
+	}
+	rem := content
+	for {
+		idx := bytes.IndexByte(rem, '\r')
+		if idx < 0 || idx+1 >= len(rem) {
+			if len(rem) > 0 {
+				_, _ = w.Write(rem)
+			}
+			break
+		}
+		if rem[idx+1] == '\n' {
+			if idx > 0 {
+				_, _ = w.Write(rem[:idx])
+			}
+			// Skip '\r'; '\n' stays at the start of the next span.
+			rem = rem[idx+1:]
+		} else {
+			_, _ = w.Write(rem[:idx+1])
+			rem = rem[idx+1:]
+		}
+	}
 }
 
 // HashSkillFiles computes the portable v2 SHA-256 content digest for a set of skill files (#2685):
@@ -972,26 +1764,36 @@ func HashSkillFiles(files []HashedFile) string {
 	}
 	entries := make([]normFile, len(files))
 	for i, f := range files {
-		entries[i] = normFile{
-			path:    strings.ReplaceAll(f.Path, `\`, "/"),
-			content: normalizeSkillLineEndings(f.Content),
+		p := f.Path
+		if strings.IndexByte(p, '\\') >= 0 {
+			p = strings.ReplaceAll(p, `\`, "/")
 		}
+		entries[i] = normFile{path: p, content: f.Content}
 	}
 	sort.Slice(entries, func(i, j int) bool {
 		return entries[i].path < entries[j].path
 	})
 	h := sha256.New()
+	var hdrStack [256]byte
 	for _, e := range entries {
-		h.Write([]byte(e.path))
-		h.Write([]byte{0})
-		h.Write([]byte(strconv.Itoa(len(e.content))))
-		h.Write([]byte{0})
-		h.Write(e.content)
+		writeFramedSkillFile(h, e.path, e.content, hdrStack[:0])
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	var sum [sha256.Size]byte
+	var hexOut [sha256.Size * 2]byte
+	h.Sum(sum[:0])
+	hex.Encode(hexOut[:], sum[:])
+	return string(hexOut[:])
 }
 
 func isWithinSkillRoot(root, candidate string) bool {
+	if candidate == root {
+		return true
+	}
+	if filepath.IsAbs(root) && filepath.IsAbs(candidate) {
+		r := strings.TrimSuffix(filepath.Clean(root), string(filepath.Separator))
+		c := filepath.Clean(candidate)
+		return c == r || strings.HasPrefix(c, r+string(filepath.Separator))
+	}
 	rel, err := filepath.Rel(root, candidate)
 	if err != nil {
 		return false
@@ -1005,43 +1807,32 @@ func isWithinSkillRoot(root, candidate string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// ComputeSkillFolderHash computes the portable v2 SHA-256 hash of a skill directory (#2685),
-// matching computeSkillFolderHash in upstream src/skill-hash.ts.
-func ComputeSkillFolderHash(skillDir string) (string, error) {
-	files, err := CollectSkillFolderFiles(skillDir)
-	if err != nil {
-		return "", err
-	}
-	return HashSkillFiles(files), nil
+type skillFolderFileRef struct {
+	relPath  string
+	fullPath string
 }
 
-// CollectSkillFolderFiles returns the files ComputeSkillFolderHash hashes for skillDir (#2722).
-func CollectSkillFolderFiles(skillDir string) ([]HashedFile, error) {
+func walkSkillFolderFileRefs(skillDir string) ([]skillFolderFileRef, error) {
 	root, err := filepath.EvalSymlinks(skillDir)
 	if err != nil {
 		return nil, err
 	}
-	if abs, err := filepath.Abs(root); err == nil {
-		root = abs
+	if !filepath.IsAbs(root) {
+		if abs, err := filepath.Abs(root); err == nil {
+			root = abs
+		}
+	} else {
+		root = filepath.Clean(root)
 	}
-	var files []HashedFile
-	var collect func(dir, prefix string, ancestors map[string]bool) error
-	collect = func(dir, prefix string, ancestors map[string]bool) error {
-		realDir, err := filepath.EvalSymlinks(dir)
-		if err != nil {
-			return nil
-		}
-		if abs, err := filepath.Abs(realDir); err == nil {
-			realDir = abs
-		}
+	var refs []skillFolderFileRef
+	ancestors := make(map[string]bool, 4)
+	var walk func(dir, realDir, prefix string) error
+	walk = func(dir, realDir, prefix string) error {
 		if ancestors[realDir] {
 			return nil
 		}
-		branch := make(map[string]bool, len(ancestors)+1)
-		for k, v := range ancestors {
-			branch[k] = v
-		}
-		branch[realDir] = true
+		ancestors[realDir] = true
+		defer delete(ancestors, realDir)
 
 		entries, err := os.ReadDir(dir)
 		if err != nil {
@@ -1049,20 +1840,26 @@ func CollectSkillFolderFiles(skillDir string) ([]HashedFile, error) {
 		}
 		for _, entry := range entries {
 			name := entry.Name()
-			if IsExcluded(name, entry.IsDir()) {
+			typ := entry.Type()
+			isDir := typ.IsDir()
+			if IsExcluded(name, isDir) {
 				continue
 			}
 			fullPath := filepath.Join(dir, name)
 			relPath := prefix + name
-			isDir := entry.IsDir()
+			childReal := ""
 
-			if entry.Type()&os.ModeSymlink != 0 {
+			if typ&os.ModeSymlink != 0 {
 				target, err := filepath.EvalSymlinks(fullPath)
 				if err != nil {
 					continue
 				}
-				if abs, err := filepath.Abs(target); err == nil {
-					target = abs
+				if !filepath.IsAbs(target) {
+					if abs, err := filepath.Abs(target); err == nil {
+						target = abs
+					}
+				} else {
+					target = filepath.Clean(target)
 				}
 				if !isWithinSkillRoot(root, target) {
 					continue
@@ -1075,26 +1872,81 @@ func CollectSkillFolderFiles(skillDir string) ([]HashedFile, error) {
 				if isDir && IsExcluded(name, true) {
 					continue
 				}
-			} else if !isDir && !entry.Type().IsRegular() {
+				childReal = target
+			} else if isDir {
+				childReal = filepath.Join(realDir, name)
+			} else if !typ.IsRegular() {
 				continue
 			}
 
 			if isDir {
-				if err := collect(fullPath, relPath+"/", branch); err != nil {
+				if err := walk(fullPath, childReal, relPath+"/"); err != nil {
 					return err
 				}
 			} else {
-				content, err := os.ReadFile(fullPath)
-				if err != nil {
-					return err
-				}
-				files = append(files, HashedFile{Path: relPath, Content: content})
+				refs = append(refs, skillFolderFileRef{relPath: relPath, fullPath: fullPath})
 			}
 		}
 		return nil
 	}
-	if err := collect(root, "", map[string]bool{}); err != nil {
+	if err := walk(root, root, ""); err != nil {
 		return nil, err
+	}
+	return refs, nil
+}
+
+// ComputeSkillFolderHash computes the portable v2 SHA-256 hash of a skill directory (#2685),
+// matching computeSkillFolderHash in upstream src/skill-hash.ts.
+func ComputeSkillFolderHash(skillDir string) (string, error) {
+	refs, err := walkSkillFolderFileRefs(skillDir)
+	if err != nil {
+		return "", err
+	}
+	for i := range refs {
+		if strings.IndexByte(refs[i].relPath, '\\') >= 0 {
+			refs[i].relPath = strings.ReplaceAll(refs[i].relPath, `\`, "/")
+		}
+	}
+	sort.Slice(refs, func(i, j int) bool {
+		return refs[i].relPath < refs[j].relPath
+	})
+	bp := hashReadBufPool.Get().(*[]byte)
+	buf := *bp
+	defer func() {
+		if cap(buf) <= 4<<20 {
+			*bp = buf[:0]
+			hashReadBufPool.Put(bp)
+		}
+	}()
+	h := sha256.New()
+	var hdrStack [256]byte
+	for _, r := range refs {
+		buf, err = readFileInto(r.fullPath, buf)
+		if err != nil {
+			return "", err
+		}
+		writeFramedSkillFile(h, r.relPath, buf, hdrStack[:0])
+	}
+	var sum [sha256.Size]byte
+	var hexOut [sha256.Size * 2]byte
+	h.Sum(sum[:0])
+	hex.Encode(hexOut[:], sum[:])
+	return string(hexOut[:]), nil
+}
+
+// CollectSkillFolderFiles returns the files ComputeSkillFolderHash hashes for skillDir (#2722).
+func CollectSkillFolderFiles(skillDir string) ([]HashedFile, error) {
+	refs, err := walkSkillFolderFileRefs(skillDir)
+	if err != nil {
+		return nil, err
+	}
+	files := make([]HashedFile, 0, len(refs))
+	for _, r := range refs {
+		content, err := os.ReadFile(r.fullPath)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, HashedFile{Path: r.relPath, Content: content})
 	}
 	return files, nil
 }
@@ -1173,59 +2025,98 @@ var skillsShExcludedSegments = map[string]bool{
 }
 
 func skillsShExtname(slashPath string) string {
-	lower := strings.ToLower(slashPath)
-	if idx := strings.LastIndex(lower, "/"); idx >= 0 {
-		lower = lower[idx+1:]
+	base := slashPath
+	if idx := strings.LastIndexByte(base, '/'); idx >= 0 {
+		base = base[idx+1:]
 	}
-	dot := strings.LastIndex(lower, ".")
+	dot := strings.LastIndexByte(base, '.')
 	if dot == -1 {
 		return ""
 	}
-	return lower[dot:]
+	ext := base[dot:]
+	for i := 0; i < len(ext); i++ {
+		if ext[i] >= 'A' && ext[i] <= 'Z' {
+			return strings.ToLower(ext)
+		}
+	}
+	return ext
+}
+
+func nextUTF16Unit(s string, pos int, pending uint16) (unit uint16, nextPos int, nextPending uint16, ok bool) {
+	if pending != 0 {
+		return pending, pos, 0, true
+	}
+	if pos >= len(s) {
+		return 0, pos, 0, false
+	}
+	c := s[pos]
+	if c < 0x80 {
+		return uint16(c), pos + 1, 0, true
+	}
+	r, size := utf8.DecodeRuneInString(s[pos:])
+	if r >= 0x10000 && r <= 0x10FFFF {
+		r1, r2 := utf16.EncodeRune(r)
+		return uint16(r1), pos + size, uint16(r2), true
+	}
+	if r >= 0xD800 && r <= 0xDFFF {
+		r = utf8.RuneError
+	}
+	return uint16(r), pos + size, 0, true
 }
 
 func utf16CodeUnitLess(a, b string) bool {
-	ua := utf16.Encode([]rune(a))
-	ub := utf16.Encode([]rune(b))
-	n := len(ua)
-	if len(ub) < n {
-		n = len(ub)
+	// Zero-alloc ASCII fast path.
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
 	}
-	for i := 0; i < n; i++ {
-		if ua[i] != ub[i] {
-			return ua[i] < ub[i]
+	i := 0
+	for i < n && a[i] < 0x80 && b[i] < 0x80 {
+		if a[i] != b[i] {
+			return a[i] < b[i]
 		}
+		i++
 	}
-	return len(ua) < len(ub)
+	if i == len(a) || i == len(b) {
+		return len(a) < len(b)
+	}
+	pa, pb := i, i
+	var penda, pendb uint16
+	for {
+		ua, npa, npea, oka := nextUTF16Unit(a, pa, penda)
+		ub, npb, npeb, okb := nextUTF16Unit(b, pb, pendb)
+		if !oka || !okb {
+			return !oka && okb
+		}
+		if ua != ub {
+			return ua < ub
+		}
+		pa, penda = npa, npea
+		pb, pendb = npb, npeb
+	}
 }
 
-func collectSkillsShDir(root, dir string, out *[]SkillTreeFile) error {
+func collectSkillsShDir(dir, prefix string, out *[]SkillTreeFile) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
 	}
 	for _, entry := range entries {
-		full := filepath.Join(dir, entry.Name())
-		info, err := os.Lstat(full)
-		if err != nil {
-			return err
-		}
-		if info.Mode()&os.ModeSymlink != 0 {
+		name := entry.Name()
+		typ := entry.Type()
+		if typ&os.ModeSymlink != 0 {
 			continue
 		}
-		if info.IsDir() {
-			if !skillsShExcludedSegments[entry.Name()] {
-				if err := collectSkillsShDir(root, full, out); err != nil {
+		full := filepath.Join(dir, name)
+		if typ.IsDir() {
+			if !skillsShExcludedSegments[name] {
+				if err := collectSkillsShDir(full, prefix+name+"/", out); err != nil {
 					return err
 				}
 			}
-		} else if info.Mode().IsRegular() {
-			rel, err := filepath.Rel(root, full)
-			if err != nil {
-				return err
-			}
-			slashRel := filepath.ToSlash(rel)
-			if skillsShBinaryExtensions[skillsShExtname(slashRel)] {
+		} else if typ.IsRegular() {
+			slashRel := prefix + name
+			if skillsShBinaryExtensions[skillsShExtname(name)] {
 				continue
 			}
 			raw, err := os.ReadFile(full)
@@ -1245,7 +2136,7 @@ func collectSkillsShDir(root, dir string, out *[]SkillTreeFile) error {
 // binary extensions, and excluded build/dependency directories), matching src/skills-sh-hash.ts.
 func CollectSkillsShFiles(dir string) ([]SkillTreeFile, error) {
 	files := []SkillTreeFile{}
-	if err := collectSkillsShDir(dir, dir, &files); err != nil {
+	if err := collectSkillsShDir(dir, "", &files); err != nil {
 		return nil, err
 	}
 	return files, nil
@@ -1261,25 +2152,111 @@ func ComputeSkillsShTreeHashFromFiles(files []SkillTreeFile) string {
 	})
 
 	h := sha256.New()
-	fmt.Fprintf(h, "skills-sh-tree-v2\n%d\n", len(sorted))
+	var numBuf [64]byte
+	hdr := append(numBuf[:0], "skills-sh-tree-v2\n"...)
+	hdr = strconv.AppendInt(hdr, int64(len(sorted)), 10)
+	hdr = append(hdr, '\n')
+	h.Write(hdr)
 	for _, f := range sorted {
-		p := []byte(f.Path)
-		c := []byte(f.Contents)
-		fmt.Fprintf(h, "%d\n", len(p))
-		h.Write(p)
-		fmt.Fprintf(h, "%d\n", len(c))
-		h.Write(c)
+		ln := strconv.AppendInt(numBuf[:0], int64(len(f.Path)), 10)
+		ln = append(ln, '\n')
+		h.Write(ln)
+		_, _ = io.WriteString(h, f.Path)
+		ln = strconv.AppendInt(numBuf[:0], int64(len(f.Contents)), 10)
+		ln = append(ln, '\n')
+		h.Write(ln)
+		_, _ = io.WriteString(h, f.Contents)
 	}
-	return hex.EncodeToString(h.Sum(nil))
+	var sum [sha256.Size]byte
+	var hexOut [sha256.Size * 2]byte
+	h.Sum(sum[:0])
+	hex.Encode(hexOut[:], sum[:])
+	return string(hexOut[:])
 }
 
 // ComputeSkillsShTreeHash reads dir via CollectSkillsShFiles and returns its skills-sh-tree-v2 hash.
 func ComputeSkillsShTreeHash(dir string) (string, error) {
-	files, err := CollectSkillsShFiles(dir)
-	if err != nil {
+	type fileRef struct {
+		slashRel string
+		full     string
+	}
+	var refs []fileRef
+	var walk func(cur, prefix string) error
+	walk = func(cur, prefix string) error {
+		entries, err := os.ReadDir(cur)
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			name := entry.Name()
+			typ := entry.Type()
+			if typ&os.ModeSymlink != 0 {
+				continue
+			}
+			full := filepath.Join(cur, name)
+			if typ.IsDir() {
+				if !skillsShExcludedSegments[name] {
+					if err := walk(full, prefix+name+"/"); err != nil {
+						return err
+					}
+				}
+			} else if typ.IsRegular() {
+				if skillsShBinaryExtensions[skillsShExtname(name)] {
+					continue
+				}
+				refs = append(refs, fileRef{slashRel: prefix + name, full: full})
+			}
+		}
+		return nil
+	}
+	if err := walk(dir, ""); err != nil {
 		return "", err
 	}
-	return ComputeSkillsShTreeHashFromFiles(files), nil
+	sort.Slice(refs, func(i, j int) bool {
+		return utf16CodeUnitLess(refs[i].slashRel, refs[j].slashRel)
+	})
+	bp := hashReadBufPool.Get().(*[]byte)
+	buf := *bp
+	defer func() {
+		if cap(buf) <= 4<<20 {
+			*bp = buf[:0]
+			hashReadBufPool.Put(bp)
+		}
+	}()
+	h := sha256.New()
+	var numBuf [64]byte
+	hdr := append(numBuf[:0], "skills-sh-tree-v2\n"...)
+	hdr = strconv.AppendInt(hdr, int64(len(refs)), 10)
+	hdr = append(hdr, '\n')
+	h.Write(hdr)
+	for _, r := range refs {
+		var err error
+		buf, err = readFileInto(r.full, buf)
+		if err != nil {
+			return "", err
+		}
+		ln := strconv.AppendInt(numBuf[:0], int64(len(r.slashRel)), 10)
+		ln = append(ln, '\n')
+		h.Write(ln)
+		_, _ = io.WriteString(h, r.slashRel)
+		if utf8.Valid(buf) {
+			ln = strconv.AppendInt(numBuf[:0], int64(len(buf)), 10)
+			ln = append(ln, '\n')
+			h.Write(ln)
+			h.Write(buf)
+		} else {
+			decoded := decodeUTF8WHATWG(buf)
+			ln = strconv.AppendInt(numBuf[:0], int64(len(decoded)), 10)
+			ln = append(ln, '\n')
+			h.Write(ln)
+			_, _ = io.WriteString(h, decoded)
+		}
+	}
+	var sum [sha256.Size]byte
+	var hexOut [sha256.Size * 2]byte
+	h.Sum(sum[:0])
+	hex.Encode(hexOut[:], sum[:])
+	return string(hexOut[:]), nil
 }
 
 // ComputeSkillTreeHash computes the skills.sh tree hash (skills-sh-tree-v2) for dir.
@@ -1287,16 +2264,22 @@ func ComputeSkillTreeHash(dir string) (string, error) {
 	return ComputeSkillsShTreeHash(dir)
 }
 
+var emptyGitTreeSHA1 = sha1.Sum([]byte("tree 0\x00"))
+
 func gitBlobSHA1(data []byte) [20]byte {
 	h := sha1.New()
-	fmt.Fprintf(h, "blob %d\x00", len(data))
+	var hdr [32]byte
+	b := append(hdr[:0], "blob "...)
+	b = strconv.AppendInt(b, int64(len(data)), 10)
+	b = append(b, 0)
+	h.Write(b)
 	h.Write(data)
 	var out [20]byte
-	copy(out[:], h.Sum(nil))
+	h.Sum(out[:0])
 	return out
 }
 
-func computeGitTreeSHA1Raw(dir string) ([20]byte, bool, error) {
+func computeGitTreeSHA1Raw(dir string, readBuf *[]byte) ([20]byte, bool, error) {
 	var zero [20]byte
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -1309,7 +2292,7 @@ func computeGitTreeSHA1Raw(dir string) ([20]byte, bool, error) {
 		sortKey string
 		sha     [20]byte
 	}
-	var items []treeItem
+	items := make([]treeItem, 0, len(entries))
 
 	for _, entry := range entries {
 		name := entry.Name()
@@ -1317,13 +2300,9 @@ func computeGitTreeSHA1Raw(dir string) ([20]byte, bool, error) {
 			continue
 		}
 		full := filepath.Join(dir, name)
-		info, err := os.Lstat(full)
-		if err != nil {
-			return zero, false, err
-		}
-		mode := info.Mode()
+		typ := entry.Type()
 		switch {
-		case mode&os.ModeSymlink != 0:
+		case typ&os.ModeSymlink != 0:
 			target, err := os.Readlink(full)
 			if err != nil {
 				return zero, false, err
@@ -1334,8 +2313,8 @@ func computeGitTreeSHA1Raw(dir string) ([20]byte, bool, error) {
 				sortKey: name,
 				sha:     gitBlobSHA1([]byte(filepath.ToSlash(target))),
 			})
-		case info.IsDir():
-			subSHA, nonEmpty, err := computeGitTreeSHA1Raw(full)
+		case typ.IsDir():
+			subSHA, nonEmpty, err := computeGitTreeSHA1Raw(full, readBuf)
 			if err != nil {
 				return zero, false, err
 			}
@@ -1348,62 +2327,80 @@ func computeGitTreeSHA1Raw(dir string) ([20]byte, bool, error) {
 				sortKey: name + "/",
 				sha:     subSHA,
 			})
-		case mode.IsRegular():
-			data, err := os.ReadFile(full)
+		case typ.IsRegular():
+			info, err := entry.Info()
+			if err != nil {
+				return zero, false, err
+			}
+			*readBuf, err = readFileInto(full, *readBuf)
 			if err != nil {
 				return zero, false, err
 			}
 			gitMode := "100644"
-			if mode&0111 != 0 {
+			if info.Mode()&0111 != 0 {
 				gitMode = "100755"
 			}
 			items = append(items, treeItem{
 				mode:    gitMode,
 				name:    name,
 				sortKey: name,
-				sha:     gitBlobSHA1(data),
+				sha:     gitBlobSHA1(*readBuf),
 			})
 		}
 	}
 
 	if len(items) == 0 && dir != "" {
 		// Empty tree object in Git is `tree 0\x00` when at root, or omitted as a subdirectory.
-		h := sha1.New()
-		h.Write([]byte("tree 0\x00"))
-		var emptySHA [20]byte
-		copy(emptySHA[:], h.Sum(nil))
-		return emptySHA, false, nil
+		return emptyGitTreeSHA1, false, nil
 	}
 
 	sort.Slice(items, func(i, j int) bool {
 		return items[i].sortKey < items[j].sortKey
 	})
 
-	var body bytes.Buffer
+	bodyLen := 0
 	for _, it := range items {
-		body.WriteString(it.mode)
-		body.WriteByte(' ')
-		body.WriteString(it.name)
-		body.WriteByte(0)
-		body.Write(it.sha[:])
+		bodyLen += len(it.mode) + 1 + len(it.name) + 1 + 20
 	}
-
 	h := sha1.New()
-	fmt.Fprintf(h, "tree %d\x00", body.Len())
-	h.Write(body.Bytes())
+	var hdr [32]byte
+	hb := append(hdr[:0], "tree "...)
+	hb = strconv.AppendInt(hb, int64(bodyLen), 10)
+	hb = append(hb, 0)
+	h.Write(hb)
+	var lineBuf [256]byte
+	for _, it := range items {
+		lb := lineBuf[:0]
+		lb = append(lb, it.mode...)
+		lb = append(lb, ' ')
+		lb = append(lb, it.name...)
+		lb = append(lb, 0)
+		lb = append(lb, it.sha[:]...)
+		h.Write(lb)
+	}
 	var out [20]byte
-	copy(out[:], h.Sum(nil))
+	h.Sum(out[:0])
 	return out, true, nil
 }
 
 // ComputeGitTreeHash computes the Git tree SHA-1 hex digest of dir in pure Go,
 // matching Git's native `git write-tree` / GitHub Trees API folder SHA.
 func ComputeGitTreeHash(dir string) (string, error) {
-	sha, _, err := computeGitTreeSHA1Raw(dir)
+	bp := hashReadBufPool.Get().(*[]byte)
+	buf := *bp
+	defer func() {
+		if cap(buf) <= 4<<20 {
+			*bp = buf[:0]
+			hashReadBufPool.Put(bp)
+		}
+	}()
+	sha, _, err := computeGitTreeSHA1Raw(dir, &buf)
 	if err != nil {
 		return "", err
 	}
-	return hex.EncodeToString(sha[:]), nil
+	var hexOut [40]byte
+	hex.Encode(hexOut[:], sha[:])
+	return string(hexOut[:]), nil
 }
 
 // GetGitRepoTreeHash resolves HEAD:<folderPath> via git rev-parse in a cloned repository,
@@ -1509,6 +2506,13 @@ func newJSONObject() *jsonObject {
 	return &jsonObject{vals: make(map[string]interface{})}
 }
 
+func newJSONObjectWithCap(n int) *jsonObject {
+	return &jsonObject{
+		keys: make([]string, 0, n),
+		vals: make(map[string]interface{}, n),
+	}
+}
+
 func (o *jsonObject) has(k string) bool {
 	_, ok := o.vals[k]
 	return ok
@@ -1550,8 +2554,197 @@ func (o *jsonObject) clone() *jsonObject {
 	return c
 }
 
+// fastJSONParser slices printable-ASCII unescaped strings directly out of a single
+// string copy of the input file, eliminating per-token string allocations.
+type fastJSONParser struct {
+	src string
+	pos int
+}
+
+func (p *fastJSONParser) skipWS() {
+	for p.pos < len(p.src) {
+		switch p.src[p.pos] {
+		case ' ', '\t', '\n', '\r':
+			p.pos++
+		default:
+			return
+		}
+	}
+}
+
+func (p *fastJSONParser) parseString() (string, bool) {
+	if p.pos >= len(p.src) || p.src[p.pos] != '"' {
+		return "", false
+	}
+	p.pos++
+	start := p.pos
+	for p.pos < len(p.src) {
+		c := p.src[p.pos]
+		if c == '"' {
+			s := p.src[start:p.pos]
+			p.pos++
+			return s, true
+		}
+		if c == '\\' || c < 0x20 || c >= 0x80 {
+			// Fall back to encoding/json for escapes, control chars, or non-ASCII UTF-8 validation.
+			return "", false
+		}
+		p.pos++
+	}
+	return "", false
+}
+
+func (p *fastJSONParser) parseValue(depth int) (interface{}, bool) {
+	if depth > 128 {
+		return nil, false
+	}
+	p.skipWS()
+	if p.pos >= len(p.src) {
+		return nil, false
+	}
+	switch p.src[p.pos] {
+	case '"':
+		return p.parseString()
+	case '{':
+		p.pos++
+		p.skipWS()
+		obj := newJSONObjectWithCap(8)
+		if p.pos < len(p.src) && p.src[p.pos] == '}' {
+			p.pos++
+			return obj, true
+		}
+		for {
+			p.skipWS()
+			k, ok := p.parseString()
+			if !ok {
+				return nil, false
+			}
+			p.skipWS()
+			if p.pos >= len(p.src) || p.src[p.pos] != ':' {
+				return nil, false
+			}
+			p.pos++
+			v, ok := p.parseValue(depth + 1)
+			if !ok {
+				return nil, false
+			}
+			obj.set(k, v)
+			p.skipWS()
+			if p.pos >= len(p.src) {
+				return nil, false
+			}
+			if p.src[p.pos] == ',' {
+				p.pos++
+				continue
+			}
+			if p.src[p.pos] == '}' {
+				p.pos++
+				return obj, true
+			}
+			return nil, false
+		}
+	case '[':
+		p.pos++
+		p.skipWS()
+		arr := []interface{}{}
+		if p.pos < len(p.src) && p.src[p.pos] == ']' {
+			p.pos++
+			return arr, true
+		}
+		for {
+			v, ok := p.parseValue(depth + 1)
+			if !ok {
+				return nil, false
+			}
+			arr = append(arr, v)
+			p.skipWS()
+			if p.pos >= len(p.src) {
+				return nil, false
+			}
+			if p.src[p.pos] == ',' {
+				p.pos++
+				continue
+			}
+			if p.src[p.pos] == ']' {
+				p.pos++
+				return arr, true
+			}
+			return nil, false
+		}
+	case 't':
+		if p.pos+4 <= len(p.src) && p.src[p.pos:p.pos+4] == "true" {
+			p.pos += 4
+			return true, true
+		}
+		return nil, false
+	case 'f':
+		if p.pos+5 <= len(p.src) && p.src[p.pos:p.pos+5] == "false" {
+			p.pos += 5
+			return false, true
+		}
+		return nil, false
+	case 'n':
+		if p.pos+4 <= len(p.src) && p.src[p.pos:p.pos+4] == "null" {
+			p.pos += 4
+			return nil, true
+		}
+		return nil, false
+	default:
+		// Strict RFC 8259 integer/number scan (fall back on anything unusual).
+		start := p.pos
+		if p.src[p.pos] == '-' {
+			p.pos++
+			if p.pos >= len(p.src) {
+				return nil, false
+			}
+		}
+		if p.src[p.pos] == '0' {
+			p.pos++
+		} else if p.src[p.pos] >= '1' && p.src[p.pos] <= '9' {
+			for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+				p.pos++
+			}
+		} else {
+			return nil, false
+		}
+		if p.pos < len(p.src) && p.src[p.pos] == '.' {
+			p.pos++
+			if p.pos >= len(p.src) || p.src[p.pos] < '0' || p.src[p.pos] > '9' {
+				return nil, false
+			}
+			for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+				p.pos++
+			}
+		}
+		if p.pos < len(p.src) && (p.src[p.pos] == 'e' || p.src[p.pos] == 'E') {
+			p.pos++
+			if p.pos < len(p.src) && (p.src[p.pos] == '+' || p.src[p.pos] == '-') {
+				p.pos++
+			}
+			if p.pos >= len(p.src) || p.src[p.pos] < '0' || p.src[p.pos] > '9' {
+				return nil, false
+			}
+			for p.pos < len(p.src) && p.src[p.pos] >= '0' && p.src[p.pos] <= '9' {
+				p.pos++
+			}
+		}
+		return json.Number(p.src[start:p.pos]), true
+	}
+}
+
 // parseOrderedJSON parses data into ordered values (see jsonObject).
 func parseOrderedJSON(data []byte) (interface{}, error) {
+	fp := fastJSONParser{src: string(data)}
+	if v, ok := fp.parseValue(0); ok {
+		fp.skipWS()
+		if fp.pos == len(fp.src) {
+			return v, nil
+		}
+	}
+	return parseOrderedJSONSlow(data)
+}
+
+func parseOrderedJSONSlow(data []byte) (interface{}, error) {
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.UseNumber()
 	v, err := decodeOrderedJSON(dec)
@@ -1612,44 +2805,45 @@ func decodeOrderedJSON(dec *json.Decoder) (interface{}, error) {
 	return nil, fmt.Errorf("invalid JSON delimiter %v", delim)
 }
 
-// toOrderedJSON converts a Go value to ordered JSON values via encoding/json, so struct
-// fields keep their declaration order and omitempty rules apply.
-func toOrderedJSON(v interface{}) (interface{}, error) {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return nil, err
-	}
-	return parseOrderedJSON(data)
-}
-
 // isJSArrayIndexKey reports whether k is a canonical array index ("0".."4294967294"), which
 // JavaScript objects enumerate before all other string keys, in ascending numeric order.
 func isJSArrayIndexKey(k string) bool {
-	if k == "" || len(k) > 10 || (len(k) > 1 && k[0] == '0') {
+	n := len(k)
+	if n == 0 || n > 10 || (n > 1 && k[0] == '0') {
 		return false
 	}
-	for i := 0; i < len(k); i++ {
-		if k[i] < '0' || k[i] > '9' {
+	var val uint64
+	for i := 0; i < n; i++ {
+		c := k[i]
+		if c < '0' || c > '9' {
 			return false
 		}
+		val = val*10 + uint64(c-'0')
 	}
-	n, err := strconv.ParseUint(k, 10, 64)
-	return err == nil && n < 4294967295
+	return val < 4294967295
 }
 
 // jsOrderKeys returns keys in JavaScript property enumeration order: array-index keys first
 // (ascending), then the remaining keys in insertion order.
 func jsOrderKeys(keys []string) []string {
-	var idx, rest []string
+	hasIdx := false
+	for _, k := range keys {
+		if len(k) > 0 && k[0] >= '0' && k[0] <= '9' && isJSArrayIndexKey(k) {
+			hasIdx = true
+			break
+		}
+	}
+	if !hasIdx {
+		return keys
+	}
+	idx := make([]string, 0, 4)
+	rest := make([]string, 0, len(keys))
 	for _, k := range keys {
 		if isJSArrayIndexKey(k) {
 			idx = append(idx, k)
 		} else {
 			rest = append(rest, k)
 		}
-	}
-	if len(idx) == 0 {
-		return keys
 	}
 	sort.SliceStable(idx, func(i, j int) bool {
 		a, _ := strconv.ParseUint(idx[i], 10, 64)
@@ -1659,8 +2853,27 @@ func jsOrderKeys(keys []string) []string {
 	return append(idx, rest...)
 }
 
+const jsonIndentSpaces = "                                                                "
+
+func writeJSONIndent(buf *bytes.Buffer, depth int) {
+	n := depth * 2
+	for n > len(jsonIndentSpaces) {
+		buf.WriteString(jsonIndentSpaces)
+		n -= len(jsonIndentSpaces)
+	}
+	buf.WriteString(jsonIndentSpaces[:n])
+}
+
 // writeJSONStringify writes v as JSON.stringify(v, null, 2) would, starting at indent.
 func writeJSONStringify(buf *bytes.Buffer, v interface{}, indent string) {
+	if indent == "" {
+		writeJSONStringifyDepth(buf, v, 0)
+		return
+	}
+	writeJSONStringifyDepth(buf, v, len(indent)/2)
+}
+
+func writeJSONStringifyDepth(buf *bytes.Buffer, v interface{}, depth int) {
 	switch t := v.(type) {
 	case nil:
 		buf.WriteString("null")
@@ -1679,33 +2892,35 @@ func writeJSONStringify(buf *bytes.Buffer, v interface{}, indent string) {
 			buf.WriteString("[]")
 			return
 		}
-		inner := indent + "  "
 		buf.WriteString("[\n")
 		for i, item := range t {
 			if i > 0 {
 				buf.WriteString(",\n")
 			}
-			buf.WriteString(inner)
-			writeJSONStringify(buf, item, inner)
+			writeJSONIndent(buf, depth+1)
+			writeJSONStringifyDepth(buf, item, depth+1)
 		}
-		buf.WriteString("\n" + indent + "]")
+		buf.WriteByte('\n')
+		writeJSONIndent(buf, depth)
+		buf.WriteByte(']')
 	case *jsonObject:
 		if len(t.keys) == 0 {
 			buf.WriteString("{}")
 			return
 		}
-		inner := indent + "  "
 		buf.WriteString("{\n")
 		for i, k := range jsOrderKeys(t.keys) {
 			if i > 0 {
 				buf.WriteString(",\n")
 			}
-			buf.WriteString(inner)
+			writeJSONIndent(buf, depth+1)
 			writeJSQuotedString(buf, k)
 			buf.WriteString(": ")
-			writeJSONStringify(buf, t.vals[k], inner)
+			writeJSONStringifyDepth(buf, t.vals[k], depth+1)
 		}
-		buf.WriteString("\n" + indent + "}")
+		buf.WriteByte('\n')
+		writeJSONIndent(buf, depth)
+		buf.WriteByte('}')
 	default:
 		buf.WriteString("null")
 	}
@@ -1716,31 +2931,55 @@ func writeJSONStringify(buf *bytes.Buffer, v interface{}, indent string) {
 func writeJSQuotedString(buf *bytes.Buffer, s string) {
 	const hexDigits = "0123456789abcdef"
 	buf.WriteByte('"')
-	for _, r := range s {
-		switch r {
-		case '"':
-			buf.WriteString(`\"`)
-		case '\\':
-			buf.WriteString(`\\`)
-		case '\b':
-			buf.WriteString(`\b`)
-		case '\f':
-			buf.WriteString(`\f`)
-		case '\n':
-			buf.WriteString(`\n`)
-		case '\r':
-			buf.WriteString(`\r`)
-		case '\t':
-			buf.WriteString(`\t`)
-		default:
-			if r < 0x20 {
-				buf.WriteString(`\u00`)
-				buf.WriteByte(hexDigits[r>>4])
-				buf.WriteByte(hexDigits[r&0xF])
-			} else {
-				buf.WriteRune(r)
+	start := 0
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			if b >= 0x20 && b != '"' && b != '\\' {
+				i++
+				continue
 			}
+			if start < i {
+				buf.WriteString(s[start:i])
+			}
+			switch b {
+			case '"':
+				buf.WriteString(`\"`)
+			case '\\':
+				buf.WriteString(`\\`)
+			case '\b':
+				buf.WriteString(`\b`)
+			case '\f':
+				buf.WriteString(`\f`)
+			case '\n':
+				buf.WriteString(`\n`)
+			case '\r':
+				buf.WriteString(`\r`)
+			case '\t':
+				buf.WriteString(`\t`)
+			default:
+				buf.WriteString(`\u00`)
+				buf.WriteByte(hexDigits[b>>4])
+				buf.WriteByte(hexDigits[b&0xF])
+			}
+			i++
+			start = i
+			continue
 		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if r == utf8.RuneError && size == 1 {
+			if start < i {
+				buf.WriteString(s[start:i])
+			}
+			buf.WriteRune(utf8.RuneError)
+			i++
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		buf.WriteString(s[start:])
 	}
 	buf.WriteByte('"')
 }
